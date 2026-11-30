@@ -20,38 +20,41 @@ st.set_page_config(
 # -------------------------------------------------------------------------------
 # 2. LOAD CITIES CONFIGURATION FROM YAML
 # -------------------------------------------------------------------------------
-DEFAULT_CITIES = {
-    "Mumbai": [19.076, 72.878],
-    "Delhi": [28.614, 77.209],
-    "Gurugram": [28.459, 77.027],
-    "Bengaluru": [12.972, 77.595],
-    "Chennai": [13.083, 80.271],
-    "Kolkata": [22.573, 88.364],
-    "Custom Location": None,
-}
-
-
 @st.cache_data
 def load_config(config_path: str = "config.yaml") -> dict:
-    if os.path.exists(config_path):
-        with open(config_path, "r") as file:
-            data = yaml.safe_load(file) or {}
-            if "major_cities" in data and isinstance(data["major_cities"], dict):
-                if "Custom Location" not in data["major_cities"]:
-                    data["major_cities"]["Custom Location"] = None
-                return data
-    return {"major_cities": DEFAULT_CITIES}
+    if not os.path.exists(config_path):
+        raise FileNotFoundError(f"Required location configuration file not found: {config_path}")
+
+    with open(config_path, "r") as file:
+        data = yaml.safe_load(file) or {}
+
+    major_cities = data.get("major_cities")
+    if not isinstance(major_cities, dict) or not major_cities:
+        raise ValueError("config.yaml must contain a non-empty 'major_cities' mapping.")
+
+    major_cities = dict(major_cities)
+    major_cities.setdefault("Custom Location", None)
+    return {"major_cities": major_cities}
 
 
-CONFIG = load_config()
+try:
+    CONFIG = load_config()
+except (OSError, yaml.YAMLError, ValueError) as exc:
+    st.error(f"Unable to load locations from config.yaml: {exc}")
+    st.stop()
+
 MAJOR_CITIES = CONFIG["major_cities"]
 
 # -------------------------------------------------------------------------------
 # 3. SESSION STATE & SIDEBAR CITY NAVIGATOR
 # -------------------------------------------------------------------------------
-valid_initial_cities = [c for c, coords in MAJOR_CITIES.items() if coords]
-first_city = valid_initial_cities[0] if valid_initial_cities else "Mumbai"
-default_lat, default_lon = MAJOR_CITIES.get(first_city, [19.076, 72.878])
+valid_initial_cities = [c for c, coords in MAJOR_CITIES.items() if coords is not None]
+if not valid_initial_cities:
+    st.error("config.yaml must define at least one location with latitude and longitude.")
+    st.stop()
+
+first_city = valid_initial_cities[0]
+default_lat, default_lon = MAJOR_CITIES[first_city]
 
 if "lat" not in st.session_state:
     st.session_state.lat = float(default_lat)
