@@ -20,7 +20,15 @@ st.set_page_config(
 # -------------------------------------------------------------------------------
 # 2. LOAD CITIES CONFIGURATION FROM YAML
 # -------------------------------------------------------------------------------
-
+DEFAULT_CITIES = {
+    "Mumbai": [19.076, 72.878],
+    "Delhi": [28.614, 77.209],
+    "Gurugram": [28.459, 77.027],
+    "Bengaluru": [12.972, 77.595],
+    "Chennai": [13.083, 80.271],
+    "Kolkata": [22.573, 88.364],
+    "Custom Location": None,
+}
 
 
 @st.cache_data
@@ -161,7 +169,7 @@ def fetch_ecmwf_ensemble_51(lat: float, lon: float, days: int = 10, model: str =
         return None
 
 
-@st.cache_data(ttl=300, show_spinner="Fetching PBL height from ECMWF IFS...")
+@st.cache_data(ttl=1800, show_spinner="Fetching PBL height from ECMWF IFS...")
 def fetch_ecmwf_ifs_pbl(lat: float, lon: float, days: int = 10):
     """Fetches boundary_layer_height exclusively from the ecmwf_ifs model."""
     url = "https://api.open-meteo.com/v1/forecast"
@@ -174,36 +182,31 @@ def fetch_ecmwf_ifs_pbl(lat: float, lon: float, days: int = 10):
         "timezone": "auto",
     }
 
-    last_error = None
-    for attempt in range(3):
-        try:
-            response = requests.get(url, params=params, timeout=(10, 60))
-            data = response.json()
+    try:
+        response = requests.get(url, params=params, timeout=30)
+        data = response.json()
 
-            if response.status_code != 200 or "hourly" not in data:
-                reason = data.get("reason", data.get("error", response.text))
-                last_error = f"ECMWF IFS PBL API warning: {reason}"
-                continue
+        if response.status_code != 200 or "hourly" not in data:
+            reason = data.get("reason", data.get("error", response.text))
+            st.warning(f"ECMWF IFS PBL API warning: {reason}")
+            return None
 
-            df_pbl = pd.DataFrame(data["hourly"])
-            if "time" not in df_pbl.columns or "boundary_layer_height" not in df_pbl.columns:
-                last_error = "PBL response did not contain time or boundary_layer_height"
-                continue
+        df_pbl = pd.DataFrame(data["hourly"])
+        if "time" not in df_pbl.columns or "boundary_layer_height" not in df_pbl.columns:
+            return None
 
-            df_pbl["time"] = pd.to_datetime(df_pbl["time"])
+        df_pbl["time"] = pd.to_datetime(df_pbl["time"])
 
-            # Convert ft to meters if API unit is ft
-            blh_unit = data.get("hourly_units", {}).get("boundary_layer_height", "m").lower()
-            if blh_unit in ("ft", "feet"):
-                df_pbl["boundary_layer_height"] = df_pbl["boundary_layer_height"] * FT_TO_METERS
+        # Convert ft to meters if API unit is ft
+        blh_unit = data.get("hourly_units", {}).get("boundary_layer_height", "m").lower()
+        if blh_unit in ("ft", "feet"):
+            df_pbl["boundary_layer_height"] = df_pbl["boundary_layer_height"] * FT_TO_METERS
 
-            return df_pbl
+        return df_pbl
 
-        except (requests.RequestException, ValueError) as exc:
-            last_error = str(exc)
-
-    st.warning(f"Could not fetch ECMWF IFS PBL data after 3 attempts: {last_error}")
-    return None
+    except (requests.RequestException, ValueError) as exc:
+        st.warning(f"Could not fetch ECMWF IFS PBL data: {exc}")
+        return None
 
 
 def get_member_cols(df: pd.DataFrame, variable: str) -> list:
@@ -247,6 +250,95 @@ def compute_ensemble_visibility(df_ens: pd.DataFrame) -> pd.DataFrame:
 
     vis_cols = [col.replace("temperature_2m", "visibility") for col in t_cols]
     return pd.DataFrame(vis_m, columns=vis_cols, index=df_ens.index)
+
+
+def render_fog_regime_summary(
+    times: pd.Series,
+    t_mean: pd.Series,
+    td_mean: pd.Series,
+    rh_mean: pd.Series,
+    ws_mean: pd.Series,
+    pr_mean: pd.Series,
+    v_mean: pd.Series,
+    df_pbl: pd.DataFrame | None,
+):
+    """Evaluates fog regime (Dense vs. Shallow), persistence duration, and renders an alert banner."""
+    # Core fog conditions across ensemble mean
+    is_fog = (
+        (rh_mean > 95.0)
+        & ((t_mean - td_mean) <= 0.8)
+        & (ws_mean < 2.5)
+        & (pr_mean < 0.1)
+        & (v_mean < 1000.0)
+    )
+
+    # Align PBL height with ensemble timestamps if available
+    if df_pbl is not None and not df_pbl.empty and "boundary_layer_height" in df_pbl.columns:
+        pbl_aligned = (
+            df_pbl.set_index("time")["boundary_layer_height"]
+            .reindex(times)
+            .reset_index(drop=True)
+        )
+        pbl_favorable = pbl_aligned.between(50.0, 300.0)
+        is_dense = is_fog & (v_mean < 500.0) & pbl_favorable
+    else:
+        is_dense = is_fog & (v_mean < 500.0)
+
+    # Marginal mist / haze check (RH > 90% and visibility < 2000 m)
+    is_mist = (~is_fog) & (rh_mean > 90.0) & (v_mean < 2000.0)
+
+    fog_hours = int(is_fog.sum())
+    dense_hours = int(is_dense.sum())
+    mist_hours = int(is_mist.sum())
+    min_vis = float(v_mean.min())
+
+    # Calculate longest continuous fog spell (persistence)
+    if fog_hours > 0:
+        spell_groups = (~is_fog).cumsum()
+        longest_spell = int(is_fog.groupby(spell_groups).sum().max())
+        first_fog_time = times[is_fog].iloc[0].strftime("%b %d %H:%M")
+        peak_idx = v_mean[is_fog].idxmin()
+        peak_time = times.loc[peak_idx].strftime("%b %d %H:%M")
+    else:
+        longest_spell = 0
+        first_fog_time = "—"
+        peak_time = times.loc[v_mean.idxmin()].strftime("%b %d %H:%M")
+
+    # Render Colored Alert Banner
+    if dense_hours >= 2:
+        regime_label = "Dense / Deep Fog"
+        st.error(
+            f"🔴 **DENSE FOG ALERT ({dense_hours} hrs forecast):** Visibility drops to **{min_vis:.0f} m** "
+            f"(peak around **{peak_time}**). Longest continuous fog spell: **{longest_spell} hrs** "
+            f"(onset **{first_fog_time}**). Expect low-visibility travel hazards and delayed morning burn-off."
+        )
+    elif fog_hours > 0:
+        regime_label = "Shallow / Ground Fog"
+        st.warning(
+            f"🟡 **SHALLOW FOG ADVISORY ({fog_hours} hrs forecast):** Patchy ground fog expected with minimum "
+            f"visibility around **{min_vis:.0f} m** (onset **{first_fog_time}**, max spell **{longest_spell} hrs**). "
+            "Likely to dissipate within 1–2 hours after sunrise."
+        )
+    elif mist_hours > 0:
+        regime_label = "Mist / Haze Only"
+        st.info(
+            f"🔵 **MIST / HAZE NOTICE ({mist_hours} hrs):** High humidity (>90%) detected, but conditions remain "
+            f"marginal for dense fog (minimum ensemble mean visibility: **{min_vis:.0f} m** around **{peak_time}**)."
+        )
+    else:
+        regime_label = "No Significant Fog"
+        st.success(
+            f"🟢 **CLEAR / LOW FOG RISK:** No sustained fog episodes detected over the next {DAYS} days "
+            f"(minimum ensemble mean visibility: **{min_vis:.0f} m**)."
+        )
+
+    # Render Summary Metric Strip
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Dominant Fog Regime", regime_label)
+    m2.metric("Total Fog Hours (<1000 m)", f"{fog_hours} hrs", f"Max spell: {longest_spell} hrs")
+    m3.metric("Dense Fog Hours (<500 m)", f"{dense_hours} hrs")
+    m4.metric("Min Ensemble Visibility", f"{min_vis:.0f} m", f"At {peak_time}")
+    st.markdown("---")
 
 
 def style_ax(ax):
@@ -336,6 +428,18 @@ for model_key, config in models_config.items():
                     v_mean = vis_df.mean(axis=1)
                     v_p10 = vis_df.quantile(0.10, axis=1)
                     v_p90 = vis_df.quantile(0.90, axis=1)
+
+                    # Render Colored Alert Banner & Fog Regime Metrics
+                    render_fog_regime_summary(
+                        times=df_ens["time"],
+                        t_mean=t_mean,
+                        td_mean=td_mean,
+                        rh_mean=rh_mean,
+                        ws_mean=ws_mean,
+                        pr_mean=pr_mean,
+                        v_mean=v_mean,
+                        df_pbl=df_pbl,
+                    )
 
                     # 1. Temperature & Dew Point
                     st.markdown("#### Temperature & Dew Point")
