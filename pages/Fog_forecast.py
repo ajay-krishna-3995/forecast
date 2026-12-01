@@ -148,7 +148,7 @@ def fetch_ecmwf_ensemble_51(lat: float, lon: float, days: int = 10, model: str =
     }
 
     try:
-        response = requests.get(url, params=params, timeout=30)
+        response = requests.get(url, params=params, timeout=60)
         data = response.json()
 
         if response.status_code != 200 or "hourly" not in data:
