@@ -1,5 +1,4 @@
 import os
-import time
 import yaml
 import requests
 import numpy as np
@@ -21,15 +20,7 @@ st.set_page_config(
 # -------------------------------------------------------------------------------
 # 2. LOAD CITIES CONFIGURATION FROM YAML
 # -------------------------------------------------------------------------------
-DEFAULT_CITIES = {
-    "Mumbai": [19.076, 72.878],
-    "Delhi": [28.614, 77.209],
-    "Gurugram": [28.459, 77.027],
-    "Bengaluru": [12.972, 77.595],
-    "Chennai": [13.083, 80.271],
-    "Kolkata": [22.573, 88.364],
-    "Custom Location": None,
-}
+
 
 
 @st.cache_data
@@ -142,6 +133,7 @@ def fetch_ecmwf_ensemble_51(lat: float, lon: float, days: int = 10, model: str =
             "wind_speed_10m",
             "dew_point_2m",
             "precipitation",
+            "cloud_cover",
         ],
         "forecast_days": days,
         "timezone": "auto",
@@ -171,7 +163,7 @@ def fetch_ecmwf_ensemble_51(lat: float, lon: float, days: int = 10, model: str =
 
 @st.cache_data(ttl=1800, show_spinner="Fetching PBL height from ECMWF IFS...")
 def fetch_ecmwf_ifs_pbl(lat: float, lon: float, days: int = 10):
-    """Fetch boundary_layer_height exclusively from ECMWF IFS, with retries."""
+    """Fetches boundary_layer_height exclusively from the ecmwf_ifs model."""
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
         "latitude": lat,
@@ -182,41 +174,31 @@ def fetch_ecmwf_ifs_pbl(lat: float, lon: float, days: int = 10):
         "timezone": "auto",
     }
 
-    last_error = None
+    try:
+        response = requests.get(url, params=params, timeout=30)
+        data = response.json()
 
-    for attempt in range(3):
-        try:
-            response = requests.get(url, params=params, timeout=60)
-            data = response.json()
+        if response.status_code != 200 or "hourly" not in data:
+            reason = data.get("reason", data.get("error", response.text))
+            st.warning(f"ECMWF IFS PBL API warning: {reason}")
+            return None
 
-            if response.status_code != 200 or "hourly" not in data:
-                reason = data.get("reason", data.get("error", response.text))
-                raise requests.RequestException(
-                    f"Open-Meteo PBL API returned {response.status_code}: {reason}"
-                )
+        df_pbl = pd.DataFrame(data["hourly"])
+        if "time" not in df_pbl.columns or "boundary_layer_height" not in df_pbl.columns:
+            return None
 
-            df_pbl = pd.DataFrame(data["hourly"])
-            if "time" not in df_pbl.columns or "boundary_layer_height" not in df_pbl.columns:
-                raise ValueError("PBL response is missing time or boundary_layer_height")
+        df_pbl["time"] = pd.to_datetime(df_pbl["time"])
 
-            df_pbl["time"] = pd.to_datetime(df_pbl["time"])
+        # Convert ft to meters if API unit is ft
+        blh_unit = data.get("hourly_units", {}).get("boundary_layer_height", "m").lower()
+        if blh_unit in ("ft", "feet"):
+            df_pbl["boundary_layer_height"] = df_pbl["boundary_layer_height"] * FT_TO_METERS
 
-            blh_unit = data.get("hourly_units", {}).get(
-                "boundary_layer_height", "m"
-            ).lower()
-            if blh_unit in ("ft", "feet"):
-                df_pbl["boundary_layer_height"] *= FT_TO_METERS
+        return df_pbl
 
-            return df_pbl
-
-        except (requests.RequestException, ValueError) as exc:
-            last_error = exc
-            if attempt < 2:
-                time.sleep(2 * (attempt + 1))
-
-    raise RuntimeError(
-        f"Could not fetch ECMWF IFS PBL data after 3 attempts: {last_error}"
-    )
+    except (requests.RequestException, ValueError) as exc:
+        st.warning(f"Could not fetch ECMWF IFS PBL data: {exc}")
+        return None
 
 
 def get_member_cols(df: pd.DataFrame, variable: str) -> list:
@@ -251,9 +233,9 @@ def compute_ensemble_visibility(df_ens: pd.DataFrame) -> pd.DataFrame:
     wind_factor = np.where(ws_ms > 2.5, 1.0 + 0.45 * (ws_ms - 2.5), 1.0)
     vis_m = vis_m * wind_factor
 
-    # Rain showers reduce visibility and wash out fog droplets
-    rain_limit = np.maximum(2500.0 / (1.0 + 0.3 * pr_arr), 1500.0)
-    vis_m = np.where(pr_arr > 0.1, np.minimum(vis_m, rain_limit), vis_m)
+    # Rain washes out fog droplets
+    rain_factor = np.where(pr_arr > 0.1, np.maximum(2500.0 / (1.0 + 0.3 * pr_arr), 1500.0), 0.0)
+    vis_m = np.maximum(vis_m, rain_factor)
 
     # Clamp between 50 m and 10,000 m
     vis_m = np.clip(vis_m, 50.0, 10000.0)
@@ -285,7 +267,7 @@ st.subheader(f"🌫️ Ensemble Fog Forecast — {location_name}")
 st.caption(
     f"Coordinates: `{st.session_state.lat:.3f}°N, {st.session_state.lon:.3f}°E` | "
     "Favorable fog conditions: RH >95%, T near dew point, wind <2.5 m/s, "
-    "no rainfall, visibility <1000 m, and PBL height 50–300 m."
+    "no rainfall, clear skies (<20% cloud cover), visibility <1000 m, and PBL height 50–300 m."
 )
 
 tab_ecmwf = st.tabs(["EU ECMWF_ENS"])[0]
@@ -306,16 +288,11 @@ for model_key, config in models_config.items():
                 DAYS,
                 config["api_id"],
             )
-
-            try:
-                df_pbl = fetch_ecmwf_ifs_pbl(
-                    st.session_state.lat,
-                    st.session_state.lon,
-                    DAYS,
-                )
-            except RuntimeError as exc:
-                df_pbl = None
-                st.warning(str(exc))
+            df_pbl = fetch_ecmwf_ifs_pbl(
+                st.session_state.lat,
+                st.session_state.lon,
+                DAYS,
+            )
 
             if df_ens is not None and not df_ens.empty:
                 try:
@@ -324,6 +301,7 @@ for model_key, config in models_config.items():
                     rh_cols = get_member_cols(df_ens, "relative_humidity_2m")
                     pr_cols = get_member_cols(df_ens, "precipitation")
                     ws_cols = get_member_cols(df_ens, "wind_speed_10m")
+                    cc_cols = get_member_cols(df_ens, "cloud_cover")
 
                     t_mean = df_ens[t_cols].mean(axis=1)
                     t_p10 = df_ens[t_cols].quantile(0.10, axis=1)
@@ -342,6 +320,11 @@ for model_key, config in models_config.items():
                     ws_mean = ws_ms_df.mean(axis=1)
                     ws_p10 = ws_ms_df.quantile(0.10, axis=1)
                     ws_p90 = ws_ms_df.quantile(0.90, axis=1)
+
+                    # Total Cloud Cover (%)
+                    cc_mean = df_ens[cc_cols].mean(axis=1)
+                    cc_p10 = df_ens[cc_cols].quantile(0.10, axis=1)
+                    cc_p90 = df_ens[cc_cols].quantile(0.90, axis=1)
 
                     # Derive 51-member visibility directly from ECMWF ensemble variables
                     vis_df = compute_ensemble_visibility(df_ens)
@@ -437,7 +420,31 @@ for model_key, config in models_config.items():
                     st.pyplot(fig_ws, clear_figure=True)
                     plt.close(fig_ws)
 
-                    # 5. Visibility (51-Member ECMWF Ensemble Derived)
+                    # 5. Total Cloud Cover (51-Member ECMWF Ensemble)
+                    st.markdown("#### Total Cloud Cover")
+                    fig_cc, ax_cc = plt.subplots(figsize=(12, 4))
+                    fig_cc.patch.set_alpha(0)
+                    style_ax(ax_cc)
+                    ax_cc.fill_between(
+                        df_ens["time"], cc_p10, cc_p90,
+                        color="#94a3b8", alpha=0.22, label="Cloud Cover P10–P90 Spread"
+                    )
+                    ax_cc.plot(
+                        df_ens["time"], cc_mean,
+                        color="#e2e8f0", linewidth=2.0, label="Ensemble Mean Cloud Cover (%)"
+                    )
+                    ax_cc.axhline(
+                        20, color="#10b981", linestyle="--", linewidth=1.0, alpha=0.75,
+                        label="Clear-Sky Radiative Cooling Threshold (<20%)"
+                    )
+                    ax_cc.set_ylabel("Cloud Cover (%)", weight="bold")
+                    ax_cc.set_ylim(0, 105)
+                    ax_cc.legend(loc="upper right", framealpha=0.1, labelcolor="white")
+                    plt.tight_layout()
+                    st.pyplot(fig_cc, clear_figure=True)
+                    plt.close(fig_cc)
+
+                    # 6. Visibility (51-Member ECMWF Ensemble Derived)
                     st.markdown("#### Visibility")
                     fig_vis, ax_vis = plt.subplots(figsize=(12, 4))
                     fig_vis.patch.set_alpha(0)
@@ -462,7 +469,7 @@ for model_key, config in models_config.items():
                     st.pyplot(fig_vis, clear_figure=True)
                     plt.close(fig_vis)
 
-                    # 6. Planetary Boundary Layer (PBL) Height from ecmwf_ifs
+                    # 7. Planetary Boundary Layer (PBL) Height from ecmwf_ifs
                     st.markdown("#### Planetary Boundary Layer (PBL) Height — ECMWF IFS")
                     if df_pbl is not None and not df_pbl.empty and df_pbl["boundary_layer_height"].notna().any():
                         fig_pbl, ax_pbl = plt.subplots(figsize=(12, 4))
