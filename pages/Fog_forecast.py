@@ -168,6 +168,46 @@ def fetch_ecmwf_ensemble_51(lat: float, lon: float, days: int = 10, model: str =
         return None
 
 
+@st.cache_data(ttl=1800, show_spinner="Fetching PBL height from ECMWF IFS...")
+def fetch_ecmwf_ifs_pbl(lat: float, lon: float, days: int = 10):
+    """Fetches boundary_layer_height exclusively from the ecmwf_ifs model."""
+    url = "https://api.open-meteo.com/v1/forecast"
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "models": "ecmwf_ifs",
+        "hourly": ["boundary_layer_height"],
+        "forecast_days": days,
+        "timezone": "auto",
+    }
+
+    try:
+        response = requests.get(url, params=params, timeout=30)
+        data = response.json()
+
+        if response.status_code != 200 or "hourly" not in data:
+            reason = data.get("reason", data.get("error", response.text))
+            st.warning(f"ECMWF IFS PBL API warning: {reason}")
+            return None
+
+        df_pbl = pd.DataFrame(data["hourly"])
+        if "time" not in df_pbl.columns or "boundary_layer_height" not in df_pbl.columns:
+            return None
+
+        df_pbl["time"] = pd.to_datetime(df_pbl["time"])
+
+        # Convert ft to meters if API unit is ft
+        blh_unit = data.get("hourly_units", {}).get("boundary_layer_height", "m").lower()
+        if blh_unit in ("ft", "feet"):
+            df_pbl["boundary_layer_height"] = df_pbl["boundary_layer_height"] * FT_TO_METERS
+
+        return df_pbl
+
+    except (requests.RequestException, ValueError) as exc:
+        st.warning(f"Could not fetch ECMWF IFS PBL data: {exc}")
+        return None
+
+
 def get_member_cols(df: pd.DataFrame, variable: str) -> list:
     member_cols = sorted([col for col in df.columns if col.startswith(f"{variable}_member")])
     return member_cols or ([variable] if variable in df.columns else [])
@@ -184,7 +224,6 @@ def compute_ensemble_visibility(df_ens: pd.DataFrame) -> pd.DataFrame:
     ws_cols = get_member_cols(df_ens, "wind_speed_10m")
     pr_cols = get_member_cols(df_ens, "precipitation")
 
-    # Align member suffixes across variables (e.g., _member01, _member02, ...)
     t_arr = df_ens[t_cols].to_numpy(dtype=float)
     td_arr = df_ens[td_cols].to_numpy(dtype=float)
     rh_arr = np.clip(df_ens[rh_cols].to_numpy(dtype=float), 1.0, 100.0)
@@ -195,18 +234,17 @@ def compute_ensemble_visibility(df_ens: pd.DataFrame) -> pd.DataFrame:
     dp_spread = np.maximum(t_arr - td_arr, 0.0)
 
     # Meteorological visibility parameterization (meters)
-    # Approaches <500 m when RH > 95%, T - Td < 0.8°C, wind < 2.5 m/s, and no rain
     vis_m = 6000.0 * np.exp(-0.085 * np.maximum(rh_arr - 70.0, 0.0)) * (1.0 + 1.4 * dp_spread)
 
-    # Turbulent mixing factor: stronger winds disperse radiation fog and improve visibility
+    # Turbulent mixing factor: stronger winds disperse radiation fog
     wind_factor = np.where(ws_ms > 2.5, 1.0 + 0.45 * (ws_ms - 2.5), 1.0)
     vis_m = vis_m * wind_factor
 
-    # Rain washes out fog droplets, keeping visibility higher unless heavy rain occurs
+    # Rain washes out fog droplets
     rain_factor = np.where(pr_arr > 0.1, np.maximum(2500.0 / (1.0 + 0.3 * pr_arr), 1500.0), 0.0)
     vis_m = np.maximum(vis_m, rain_factor)
 
-    # Clamp between 50 m (dense fog floor) and 10,000 m (clear sky cap)
+    # Clamp between 50 m and 10,000 m
     vis_m = np.clip(vis_m, 50.0, 10000.0)
 
     vis_cols = [col.replace("temperature_2m", "visibility") for col in t_cols]
@@ -235,8 +273,8 @@ location_name = get_location_name(st.session_state.lat, st.session_state.lon, se
 st.subheader(f"🌫️ Ensemble Fog Forecast — {location_name}")
 st.caption(
     f"Coordinates: `{st.session_state.lat:.3f}°N, {st.session_state.lon:.3f}°E` | "
-    "Fog conditions: relative humidity >95%, temperature near the dew point, "
-    "wind speed <2.5 m/s, no rainfall, and visibility <500 m."
+    "Favorable fog conditions: RH >95%, T near dew point, wind <2.5 m/s, "
+    "no rainfall, visibility <1000 m, and PBL height 50–300 m."
 )
 
 tab_ecmwf = st.tabs(["EU ECMWF_ENS"])[0]
@@ -256,6 +294,11 @@ for model_key, config in models_config.items():
                 st.session_state.lon,
                 DAYS,
                 config["api_id"],
+            )
+            df_pbl = fetch_ecmwf_ifs_pbl(
+                st.session_state.lat,
+                st.session_state.lon,
+                DAYS,
             )
 
             if df_ens is not None and not df_ens.empty:
@@ -393,7 +436,7 @@ for model_key, config in models_config.items():
                     )
                     ax_vis.axhspan(0, 1000, color="#ef4444", alpha=0.10, label="Dense Fog Zone (<1000 m)")
                     ax_vis.axhline(
-                        500, color="#ef4444", linestyle="--", linewidth=1.0, alpha=0.75,
+                        1000, color="#ef4444", linestyle="--", linewidth=1.0, alpha=0.75,
                         label="Fog Visibility Threshold (1000 m)"
                     )
                     ax_vis.set_ylabel("Visibility (m)", weight="bold")
@@ -402,6 +445,31 @@ for model_key, config in models_config.items():
                     plt.tight_layout()
                     st.pyplot(fig_vis, clear_figure=True)
                     plt.close(fig_vis)
+
+                    # 6. Planetary Boundary Layer (PBL) Height from ecmwf_ifs
+                    st.markdown("#### Planetary Boundary Layer (PBL) Height — ECMWF IFS")
+                    if df_pbl is not None and not df_pbl.empty and df_pbl["boundary_layer_height"].notna().any():
+                        fig_pbl, ax_pbl = plt.subplots(figsize=(12, 4))
+                        fig_pbl.patch.set_alpha(0)
+                        style_ax(ax_pbl)
+                        ax_pbl.plot(
+                            df_pbl["time"], df_pbl["boundary_layer_height"],
+                            color="#a855f7", linewidth=2.0, label="ECMWF IFS PBL Height (m)"
+                        )
+                        ax_pbl.axhspan(
+                            50, 300, color="#10b981", alpha=0.14,
+                            label="Favorable Fog PBL (50–300 m)"
+                        )
+                        ax_pbl.axhline(50, color="#10b981", linestyle="--", linewidth=1.0, alpha=0.75)
+                        ax_pbl.axhline(300, color="#10b981", linestyle="--", linewidth=1.0, alpha=0.75)
+                        ax_pbl.set_ylabel("PBL Height (m)", weight="bold")
+                        ax_pbl.set_ylim(bottom=0)
+                        ax_pbl.legend(loc="upper right", framealpha=0.1, labelcolor="white")
+                        plt.tight_layout()
+                        st.pyplot(fig_pbl, clear_figure=True)
+                        plt.close(fig_pbl)
+                    else:
+                        st.info("PBL height data was not returned by ecmwf_ifs for this location/horizon.")
 
                 except Exception as plot_err:
                     st.error(f"Failed to assemble the {config['title']} time-series charts: {str(plot_err)}")
