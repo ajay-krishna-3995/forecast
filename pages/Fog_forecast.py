@@ -147,27 +147,37 @@ def fetch_ecmwf_ensemble_51(lat: float, lon: float, days: int = 10, model: str =
         "timezone": "auto",
     }
 
-    try:
-        response = requests.get(url, params=params, timeout=60)
-        data = response.json()
 
-        if response.status_code != 200 or "hourly" not in data:
-            reason = data.get("reason", data.get("error", response.text))
-            st.error(f"Open-Meteo Ensemble API error: {reason}")
-            return None
+    last_error = None
+    for attempt in range(3):
+        try:
+            response = requests.get(url, params=params, timeout=(10, 60))
+            data = response.json()
 
-        df_ens = pd.DataFrame(data["hourly"])
-        if "time" not in df_ens.columns:
-            st.error(f"Ensemble API response has no time column. Returned: {list(df_ens.columns)}")
-            return None
+            if response.status_code != 200 or "hourly" not in data:
+                reason = data.get("reason", data.get("error", response.text))
+                last_error = f"ECMWF IFS PBL API warning: {reason}"
+                continue
 
-        df_ens["time"] = pd.to_datetime(df_ens["time"])
-        return df_ens
+            df_pbl = pd.DataFrame(data["hourly"])
+            if "time" not in df_pbl.columns or "boundary_layer_height" not in df_pbl.columns:
+                last_error = "PBL response did not contain time or boundary_layer_height"
+                continue
 
-    except (requests.RequestException, ValueError) as exc:
-        st.error(f"Could not fetch or parse ensemble data: {exc}")
-        return None
+            df_pbl["time"] = pd.to_datetime(df_pbl["time"])
 
+            # Convert ft to meters if API unit is ft
+            blh_unit = data.get("hourly_units", {}).get("boundary_layer_height", "m").lower()
+            if blh_unit in ("ft", "feet"):
+                df_pbl["boundary_layer_height"] = df_pbl["boundary_layer_height"] * FT_TO_METERS
+
+            return df_pbl
+
+        except (requests.RequestException, ValueError) as exc:
+            last_error = str(exc)
+
+    st.warning(f"Could not fetch ECMWF IFS PBL data after 3 attempts: {last_error}")
+    return None
 
 @st.cache_data(ttl=1800, show_spinner="Fetching PBL height from ECMWF IFS...")
 def fetch_ecmwf_ifs_pbl(lat: float, lon: float, days: int = 10):
