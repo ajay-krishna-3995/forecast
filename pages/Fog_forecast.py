@@ -1,4 +1,5 @@
 import os
+import time
 import yaml
 import requests
 import numpy as np
@@ -170,7 +171,7 @@ def fetch_ecmwf_ensemble_51(lat: float, lon: float, days: int = 10, model: str =
 
 @st.cache_data(ttl=1800, show_spinner="Fetching PBL height from ECMWF IFS...")
 def fetch_ecmwf_ifs_pbl(lat: float, lon: float, days: int = 10):
-    """Fetches boundary_layer_height exclusively from the ecmwf_ifs model."""
+    """Fetch boundary_layer_height exclusively from ECMWF IFS, with retries."""
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
         "latitude": lat,
@@ -181,31 +182,41 @@ def fetch_ecmwf_ifs_pbl(lat: float, lon: float, days: int = 10):
         "timezone": "auto",
     }
 
-    try:
-        response = requests.get(url, params=params, timeout=30)
-        data = response.json()
+    last_error = None
 
-        if response.status_code != 200 or "hourly" not in data:
-            reason = data.get("reason", data.get("error", response.text))
-            st.warning(f"ECMWF IFS PBL API warning: {reason}")
-            return None
+    for attempt in range(3):
+        try:
+            response = requests.get(url, params=params, timeout=60)
+            data = response.json()
 
-        df_pbl = pd.DataFrame(data["hourly"])
-        if "time" not in df_pbl.columns or "boundary_layer_height" not in df_pbl.columns:
-            return None
+            if response.status_code != 200 or "hourly" not in data:
+                reason = data.get("reason", data.get("error", response.text))
+                raise requests.RequestException(
+                    f"Open-Meteo PBL API returned {response.status_code}: {reason}"
+                )
 
-        df_pbl["time"] = pd.to_datetime(df_pbl["time"])
+            df_pbl = pd.DataFrame(data["hourly"])
+            if "time" not in df_pbl.columns or "boundary_layer_height" not in df_pbl.columns:
+                raise ValueError("PBL response is missing time or boundary_layer_height")
 
-        # Convert ft to meters if API unit is ft
-        blh_unit = data.get("hourly_units", {}).get("boundary_layer_height", "m").lower()
-        if blh_unit in ("ft", "feet"):
-            df_pbl["boundary_layer_height"] = df_pbl["boundary_layer_height"] * FT_TO_METERS
+            df_pbl["time"] = pd.to_datetime(df_pbl["time"])
 
-        return df_pbl
+            blh_unit = data.get("hourly_units", {}).get(
+                "boundary_layer_height", "m"
+            ).lower()
+            if blh_unit in ("ft", "feet"):
+                df_pbl["boundary_layer_height"] *= FT_TO_METERS
 
-    except (requests.RequestException, ValueError) as exc:
-        st.warning(f"Could not fetch ECMWF IFS PBL data: {exc}")
-        return None
+            return df_pbl
+
+        except (requests.RequestException, ValueError) as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1))
+
+    raise RuntimeError(
+        f"Could not fetch ECMWF IFS PBL data after 3 attempts: {last_error}"
+    )
 
 
 def get_member_cols(df: pd.DataFrame, variable: str) -> list:
@@ -240,9 +251,9 @@ def compute_ensemble_visibility(df_ens: pd.DataFrame) -> pd.DataFrame:
     wind_factor = np.where(ws_ms > 2.5, 1.0 + 0.45 * (ws_ms - 2.5), 1.0)
     vis_m = vis_m * wind_factor
 
-    # Rain washes out fog droplets
-    rain_factor = np.where(pr_arr > 0.1, np.maximum(2500.0 / (1.0 + 0.3 * pr_arr), 1500.0), 0.0)
-    vis_m = np.maximum(vis_m, rain_factor)
+    # Rain showers reduce visibility and wash out fog droplets
+    rain_limit = np.maximum(2500.0 / (1.0 + 0.3 * pr_arr), 1500.0)
+    vis_m = np.where(pr_arr > 0.1, np.minimum(vis_m, rain_limit), vis_m)
 
     # Clamp between 50 m and 10,000 m
     vis_m = np.clip(vis_m, 50.0, 10000.0)
@@ -295,11 +306,16 @@ for model_key, config in models_config.items():
                 DAYS,
                 config["api_id"],
             )
-            df_pbl = fetch_ecmwf_ifs_pbl(
-                st.session_state.lat,
-                st.session_state.lon,
-                DAYS,
-            )
+
+            try:
+                df_pbl = fetch_ecmwf_ifs_pbl(
+                    st.session_state.lat,
+                    st.session_state.lon,
+                    DAYS,
+                )
+            except RuntimeError as exc:
+                df_pbl = None
+                st.warning(str(exc))
 
             if df_ens is not None and not df_ens.empty:
                 try:
