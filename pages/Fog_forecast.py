@@ -263,7 +263,44 @@ def render_fog_summary(times, t_mean, td_mean, rh_mean, ws_mean, pr_mean, v_mean
         & (pr_mean < 0.1)
         & (v_mean < 1000.0)
     )
+    FOG_WARNING_CLASSES = (
+    ("Shallow Fog", 500, 1000),
+    ("Moderate Fog", 200, 500),
+    ("Dense Fog", 50, 200),
+    ("Very Dense Fog", 0, 50),
+)
 
+def classify_fog_warning(visibility_m: float) -> str:
+    if pd.isna(visibility_m):
+        return ""
+    for warning, lower_bound, upper_bound in FOG_WARNING_CLASSES:
+        if lower_bound <= visibility_m < upper_bound:
+            return warning
+    return ""
+def build_fog_warning_download(location_name, times, v_mean):
+    warnings = []
+
+    for time_value, visibility_m in zip(times, v_mean):
+        warning = classify_fog_warning(float(visibility_m))
+
+        if warning:
+            warnings.append(
+                {
+                    "Location": location_name,
+                    "Valid Time": pd.Timestamp(time_value).strftime("%Y-%m-%d %H:%M"),
+                    "Warning": warning,
+                    "Visibility (m)": int(round(float(visibility_m))),
+                }
+            )
+
+    if warnings:
+        return pd.DataFrame(warnings).to_csv(index=False).encode("utf-8")
+
+    return (
+        "Location,Valid Time,Warning,Visibility (m)\n"
+        f"{location_name},{pd.Timestamp(times.iloc[0]).strftime('%Y-%m-%d %H:%M')},"
+        "No Fog Warning,NA\n"
+    ).encode("utf-8")
     if df_pbl is not None and not df_pbl.empty and "boundary_layer_height" in df_pbl.columns:
         pbl_aligned = df_pbl.set_index("time")["boundary_layer_height"].reindex(times).reset_index(drop=True)
         pbl_favorable = pbl_aligned.between(50.0, 300.0)
@@ -320,45 +357,7 @@ def render_fog_summary(times, t_mean, td_mean, rh_mean, ws_mean, pr_mean, v_mean
     m3.metric("Dense Fog Hours (<500 m)", f"{dense_hours} hrs")
     m4.metric("Min Ensemble Visibility", f"{min_vis:.0f} m", f"At {peak_time}")
     st.markdown("---")
-FOG_WARNING_CLASSES = (
-    ("Shallow Fog", 500, 1000),
-    ("Moderate Fog", 200, 500),
-    ("Dense Fog", 50, 200),
-    ("Very Dense Fog", 0, 50),
-)
 
-
-def classify_fog_warning(visibility_m: float) -> str:
-    if pd.isna(visibility_m):
-        return ""
-    for warning, lower_bound, upper_bound in FOG_WARNING_CLASSES:
-        if lower_bound <= visibility_m < upper_bound:
-            return warning
-    return ""
-def build_fog_warning_download(location_name, times, v_mean):
-    warnings = []
-
-    for time_value, visibility_m in zip(times, v_mean):
-        warning = classify_fog_warning(float(visibility_m))
-
-        if warning:
-            warnings.append(
-                {
-                    "Location": location_name,
-                    "Valid Time": pd.Timestamp(time_value).strftime("%Y-%m-%d %H:%M"),
-                    "Warning": warning,
-                    "Visibility (m)": int(round(float(visibility_m))),
-                }
-            )
-
-    if warnings:
-        return pd.DataFrame(warnings).to_csv(index=False).encode("utf-8")
-
-    return (
-        "Location,Valid Time,Warning,Visibility (m)\n"
-        f"{location_name},{pd.Timestamp(times.iloc[0]).strftime('%Y-%m-%d %H:%M')},"
-        "No Fog Warning,NA\n"
-    ).encode("utf-8")
 
 def style_ax(ax):
     ax.patch.set_alpha(0)
@@ -506,6 +505,22 @@ with tab_ecmwf:
                 st.pyplot(fig, clear_figure=True)
 
                 st.markdown("#### Planetary Boundary Layer (PBL) Height — ECMWF IFS")
+                                st.markdown("---")
+                st.markdown("### Download Fog Warning")
+
+                fog_warning_csv = build_fog_warning_download(
+                    location_name=location_name,
+                    times=df["time"],
+                    v_mean=v_mean,
+                )
+
+                st.download_button(
+                    label="⬇️ Download Fog Warning",
+                    data=fog_warning_csv,
+                    file_name=f"fog_warning_{location_name.replace(' ', '_').lower()}.csv",
+                    mime="text/csv",
+                    help="Download only the fog warning locations, times, categories and visibility.",
+                )
                 if df_pbl is not None and not df_pbl.empty and df_pbl["boundary_layer_height"].notna().any():
                     fig, ax = plt.subplots(figsize=(12, 4))
                     fig.patch.set_alpha(0)
@@ -524,19 +539,3 @@ with tab_ecmwf:
 
             except Exception as plot_error:
                 st.error(f"Failed to assemble ECMWF IFS Ensemble time-series charts: {plot_error}")
-                st.markdown("---")
-                st.markdown("### Download Fog Warning")
-
-                fog_warning_csv = build_fog_warning_download(
-                    location_name=location_name,
-                    times=df["time"],
-                    v_mean=v_mean,
-                )
-
-                st.download_button(
-                    label="⬇️ Download Fog Warning",
-                    data=fog_warning_csv,
-                    file_name=f"fog_warning_{location_name.replace(' ', '_').lower()}.csv",
-                    mime="text/csv",
-                    help="Download only the fog warning locations, times, categories and visibility.",
-                )
