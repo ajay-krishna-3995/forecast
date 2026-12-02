@@ -21,4 +21,4 @@ xarray
 cfgrib
 ecmwf-opendata
 openpyxl
-html
+lxml
