@@ -325,7 +325,7 @@ def generate_fog_pattern_excel(days: int = 7) -> bytes:
         all_dates = [start_date + pd.Timedelta(days=i) for i in range(days)]
 
     week_num = all_dates[0].isocalendar().week
-    title_text = f"Fog Pattern, Week {week_num} (Basis Monday)"
+    title_text = f"Fog Pattern, Week {week_num}"
     date_headers = [format_ordinal_date(d) for d in all_dates]
     day_names = [d.strftime("%A") for d in all_dates]
 
