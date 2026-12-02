@@ -1,5 +1,7 @@
+import io
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
@@ -27,12 +29,29 @@ DEFAULT_CITIES = {
     "Custom Location": None,
 }
 
-FOG_WARNING_CLASSES = (
-    ("Shallow Fog", 500, 1000),
-    ("Moderate Fog", 200, 500),
-    ("Dense Fog", 50, 200),
-    ("Very Dense Fog", 0, 50),
-)
+REPORT_REGIONS = {
+    "Jammu": (32.7266, 74.8570),
+    "Amritsar": (31.6340, 74.8723),
+    "Jalandhar": (31.3260, 75.5762),
+    "Dehradun": (30.3165, 78.0322),
+    "Ludhiana": (30.9010, 75.8573),
+    "Chandigarh": (30.7333, 76.7794),
+    "Kanpur": (26.4499, 80.3319),
+    "Delhi NCR": (28.6139, 77.2090),
+    "Bhopal": (23.2599, 77.4126),
+    "Pune": (18.5204, 73.8567),
+    "Lucknow": (26.8467, 80.9462),
+    "Agra": (27.1767, 78.0081),
+    "Jaipur": (26.9124, 75.7873),
+}
+
+FOG_SEVERITY_RANK = {
+    "No FOG": 0,
+    "Shallow Fog": 1,
+    "Moderate Fog": 2,
+    "Dense Fog": 3,
+    "Very Dense Fog": 4,
+}
 
 
 @st.cache_data
@@ -66,35 +85,13 @@ def find_matched_city(lat: float, lon: float) -> str:
     return "Custom Location"
 
 
-st.sidebar.header("📍 Location Navigator")
-city_names = list(MAJOR_CITIES.keys())
-matched_city = find_matched_city(st.session_state.lat, st.session_state.lon)
-default_idx = city_names.index(matched_city) if matched_city in city_names else city_names.index("Custom Location")
-
-selected_city = st.sidebar.selectbox("🌆 Quick Select Station", city_names, index=default_idx)
-
-if selected_city != matched_city and selected_city != "Custom Location":
-    coords = MAJOR_CITIES[selected_city]
-    if coords:
-        st.session_state.lat = float(coords[0])
-        st.session_state.lon = float(coords[1])
-        st.rerun()
-
-col1, col2 = st.sidebar.columns(2)
-with col1:
-    lat_input = st.number_input("Lat (°N)", -90.0, 90.0, st.session_state.lat, 0.001, format="%.3f")
-with col2:
-    lon_input = st.number_input("Lon (°E)", -180.0, 180.0, st.session_state.lon, 0.001, format="%.3f")
-
-if lat_input != st.session_state.lat or lon_input != st.session_state.lon:
-    st.session_state.lat = lat_input
-    st.session_state.lon = lon_input
-    st.rerun()
-
-st.sidebar.markdown("---")
-DAYS = st.sidebar.slider("Forecast Lookahead Horizon (Days)", 1, 10, 7)
-
-FT_TO_METERS = 0.3048
+def format_ordinal_date(ts: pd.Timestamp) -> str:
+    day = ts.day
+    if 11 <= (day % 100) <= 13:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+    return f"{day}{suffix} {ts.strftime('%B')}"
 
 
 @st.cache_data(show_spinner=False)
@@ -119,14 +116,13 @@ def get_location_name(lat: float, lon: float, city_label: str) -> str:
 
 
 def get_member_cols(df: pd.DataFrame, variable: str) -> list:
-    member_cols = sorted(
+    return sorted(
         col for col in df.columns
         if col == variable or col.startswith(f"{variable}_member")
     )
-    return member_cols
 
 
-@st.cache_data(ttl=1800, show_spinner="Fetching ECMWF ensemble data from Open-Meteo...")
+@st.cache_data(ttl=1800, show_spinner=False)
 def fetch_ecmwf_ensemble_51(lat: float, lon: float, days: int = 10, model: str = "ecmwf_ifs025"):
     """Fetch ensemble forecast variables; PBL is intentionally not expected here."""
     url = "https://ensemble-api.open-meteo.com/v1/ensemble"
@@ -181,15 +177,14 @@ def fetch_ecmwf_ensemble_51(lat: float, lon: float, days: int = 10, model: str =
                         if df["time"].isna().any():
                             last_error = "Ensemble API returned invalid time values"
                         else:
-                            return df
+                            return df, None
         except (requests.RequestException, ValueError) as exc:
             last_error = str(exc)
 
         if attempt < 2:
             time.sleep(1.5 * (attempt + 1))
 
-    st.error(f"Could not fetch ECMWF ensemble data after 3 attempts: {last_error}")
-    return None
+    return None, last_error
 
 
 @st.cache_data(ttl=1800, show_spinner="Fetching PBL height from ECMWF IFS...")
@@ -204,8 +199,9 @@ def fetch_ecmwf_ifs_pbl(lat: float, lon: float, days: int = 10):
         "forecast_days": days,
         "timezone": "auto",
     }
-
+    FT_TO_METERS = 0.3048
     last_error = "Unknown API error"
+
     for attempt in range(3):
         try:
             response = requests.get(url, params=params, timeout=(20, 80))
@@ -262,46 +258,210 @@ def compute_ensemble_visibility(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(vis_m, columns=vis_cols, index=df.index)
 
 
-def classify_fog_warning(visibility_m: float) -> str:
-    if pd.isna(visibility_m):
-        return ""
-    for warning, lower_bound, upper_bound in FOG_WARNING_CLASSES:
-        if lower_bound <= visibility_m < upper_bound:
-            return warning
-    return ""
+def classify_hourly_fog(rh: float, t: float, td: float, ws: float, pr: float, vis_m: float) -> str:
+    is_fog = (
+        rh > 95.0
+        and (t - td) <= 0.8
+        and ws < 2.5
+        and pr < 0.1
+        and vis_m < 1000.0
+    )
+    if not is_fog:
+        return "No FOG"
+    if vis_m < 50.0:
+        return "Very Dense Fog"
+    if vis_m < 200.0:
+        return "Dense Fog"
+    if vis_m < 500.0:
+        return "Moderate Fog"
+    return "Shallow Fog"
 
 
-def build_fog_warning_download(location_name, times, v_mean, is_fog=None) -> bytes:
-    warnings = []
-    fog_mask = is_fog if is_fog is not None else [True] * len(times)
+def compute_daily_region_fog(region_name: str, lat: float, lon: float, days: int) -> dict:
+    df, err = fetch_ecmwf_ensemble_51(lat, lon, days, "ecmwf_ifs025")
+    if df is None or df.empty:
+        return {"Region": region_name, "_error": err or "Unavailable"}
 
-    for time_value, visibility_m, fog_flag in zip(times, v_mean, fog_mask):
-        if not fog_flag:
-            continue
-        warning = classify_fog_warning(float(visibility_m))
-        if warning:
-            warnings.append(
-                {
-                    "Location": location_name,
-                    "Valid Time": pd.Timestamp(time_value).strftime("%Y-%m-%d %H:%M"),
-                    "Warning": warning,
-                    "Visibility (m)": int(round(float(visibility_m))),
-                }
-            )
+    t_mean = df[get_member_cols(df, "temperature_2m")].mean(axis=1)
+    td_mean = df[get_member_cols(df, "dew_point_2m")].mean(axis=1)
+    rh_mean = df[get_member_cols(df, "relative_humidity_2m")].mean(axis=1)
+    ws_mean = (df[get_member_cols(df, "wind_speed_10m")] / 3.6).mean(axis=1)
+    pr_mean = df[get_member_cols(df, "precipitation")].mean(axis=1)
+    v_mean = compute_ensemble_visibility(df).mean(axis=1)
 
-    if not warnings:
-        warnings.append(
-            {
-                "Location": location_name,
-                "Valid Time": pd.Timestamp(times.iloc[0]).strftime("%Y-%m-%d %H:%M"),
-                "Warning": "No Fog Warning",
-                "Visibility (m)": "NA",
-            }
+    hourly_labels = [
+        classify_hourly_fog(rh, t, td, ws, pr, v)
+        for rh, t, td, ws, pr, v in zip(rh_mean, t_mean, td_mean, ws_mean, pr_mean, v_mean)
+    ]
+
+    temp_df = pd.DataFrame({"date": df["time"].dt.normalize(), "label": hourly_labels})
+    daily_status = {}
+    for date_val, group in temp_df.groupby("date", sort=True):
+        worst_label = max(group["label"], key=lambda x: FOG_SEVERITY_RANK[x])
+        daily_status[pd.Timestamp(date_val)] = worst_label
+
+    return {"Region": region_name, "daily": daily_status}
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def generate_fog_pattern_excel(days: int = 7) -> bytes:
+    """Build the multi-city Fog Pattern Excel sheet matching the requested template."""
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        futures = [
+            executor.submit(compute_daily_region_fog, region, coords[0], coords[1], days)
+            for region, coords in REPORT_REGIONS.items()
+        ]
+        results = [future.result() for future in futures]
+
+    # Collect sorted unique forecast dates from the first valid region
+    all_dates = []
+    for res in results:
+        if "daily" in res and res["daily"]:
+            all_dates = sorted(res["daily"].keys())[:days]
+            break
+
+    if not all_dates:
+        start_date = pd.Timestamp.now().normalize()
+        all_dates = [start_date + pd.Timedelta(days=i) for i in range(days)]
+
+    week_num = all_dates[0].isocalendar().week
+    title_text = f"Fog Pattern, Week {week_num} (Basis Monday)"
+    date_headers = [format_ordinal_date(d) for d in all_dates]
+    day_names = [d.strftime("%A") for d in all_dates]
+
+    rows = []
+    for idx, res in enumerate(results):
+        row = {"Region": res["Region"]}
+        for d, d_col, day_name in zip(all_dates, date_headers, day_names):
+            # First region row displays the day of week under the date headers
+            if idx == 0:
+                row[d_col] = day_name
+            elif "daily" in res:
+                row[d_col] = res["daily"].get(d, "No FOG")
+            else:
+                row[d_col] = "Data Unavailable"
+        rows.append(row)
+
+    report_df = pd.DataFrame(rows, columns=["Region"] + date_headers)
+
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        report_df.to_excel(writer, index=False, startrow=1, sheet_name="Fog Pattern")
+        ws = writer.sheets["Fog Pattern"]
+
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+        # Title Row (Row 1)
+        ws.cell(row=1, column=1, value=title_text)
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(date_headers) + 1)
+        title_cell = ws.cell(row=1, column=1)
+        title_cell.font = Font(bold=True, size=12, color="1F2937")
+        title_cell.alignment = Alignment(horizontal="left", vertical="center")
+        ws.row_dimensions[1].height = 24
+
+        header_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+        header_font = Font(bold=True, color="FFFFFF", size=10)
+        day_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+        day_font = Font(bold=True, color="1E293B", size=10)
+        fog_fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+        fog_font = Font(bold=True, color="991B1B", size=10)
+        clear_font = Font(color="374151", size=10)
+        thin_border = Border(
+            left=Side(style="thin", color="CBD5E1"),
+            right=Side(style="thin", color="CBD5E1"),
+            top=Side(style="thin", color="CBD5E1"),
+            bottom=Side(style="thin", color="CBD5E1"),
         )
 
-    return pd.DataFrame(warnings).to_csv(index=False).encode("utf-8")
+        # Style Header Row (Row 2)
+        for col_idx in range(1, len(date_headers) + 2):
+            cell = ws.cell(row=2, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = thin_border
+        ws.row_dimensions[2].height = 22
+
+        # Style Data Rows (Row 3+)
+        for r_idx in range(3, len(rows) + 3):
+            ws.row_dimensions[r_idx].height = 20
+            for c_idx in range(1, len(date_headers) + 2):
+                cell = ws.cell(row=r_idx, column=c_idx)
+                cell.border = thin_border
+                val = str(cell.value or "")
+
+                if c_idx == 1:
+                    cell.font = Font(bold=True, color="111827", size=10)
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+                elif r_idx == 3:
+                    cell.fill = day_fill
+                    cell.font = day_font
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                else:
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                    if "Fog" in val and val != "No FOG":
+                        cell.fill = fog_fill
+                        cell.font = fog_font
+                    else:
+                        cell.font = clear_font
+
+        # Auto-fit column widths
+        ws.column_dimensions["A"].width = 16
+        for c_idx in range(2, len(date_headers) + 2):
+            col_letter = ws.cell(row=2, column=c_idx).column_letter
+            ws.column_dimensions[col_letter].width = 16
+
+    return output.getvalue()
 
 
+# ================= SIDEBAR =================
+st.sidebar.header("📍 Location Navigator")
+city_names = list(MAJOR_CITIES.keys())
+matched_city = find_matched_city(st.session_state.lat, st.session_state.lon)
+default_idx = city_names.index(matched_city) if matched_city in city_names else city_names.index("Custom Location")
+
+selected_city = st.sidebar.selectbox("🌆 Quick Select Station", city_names, index=default_idx)
+
+if selected_city != matched_city and selected_city != "Custom Location":
+    coords = MAJOR_CITIES[selected_city]
+    if coords:
+        st.session_state.lat = float(coords[0])
+        st.session_state.lon = float(coords[1])
+        st.rerun()
+
+col1, col2 = st.sidebar.columns(2)
+with col1:
+    lat_input = st.number_input("Lat (°N)", -90.0, 90.0, st.session_state.lat, 0.001, format="%.3f")
+with col2:
+    lon_input = st.number_input("Lon (°E)", -180.0, 180.0, st.session_state.lon, 0.001, format="%.3f")
+
+if lat_input != st.session_state.lat or lon_input != st.session_state.lon:
+    st.session_state.lat = lat_input
+    st.session_state.lon = lon_input
+    st.rerun()
+
+st.sidebar.markdown("---")
+DAYS = st.sidebar.slider("Forecast Lookahead Horizon (Days)", 1, 10, 7)
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("📥 Multi-City Fog Report")
+if st.sidebar.button("Prepare All-Cities Fog Report", use_container_width=True):
+    with st.sidebar.spinner("Compiling fog forecast for all 13 regions..."):
+        st.session_state["fog_report_xlsx"] = generate_fog_pattern_excel(DAYS)
+        st.session_state["fog_report_days"] = DAYS
+
+if "fog_report_xlsx" in st.session_state:
+    week_label = pd.Timestamp.now().isocalendar().week
+    st.sidebar.download_button(
+        label="⬇️ Download Fog Pattern (.xlsx)",
+        data=st.session_state["fog_report_xlsx"],
+        file_name=f"Fog_Pattern_Week_{week_label}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
+
+
+# ================= MAIN DASHBOARD =================
 def render_fog_summary(times, t_mean, td_mean, rh_mean, ws_mean, pr_mean, v_mean, df_pbl):
     is_fog = (
         (rh_mean > 95.0)
@@ -367,7 +527,6 @@ def render_fog_summary(times, t_mean, td_mean, rh_mean, ws_mean, pr_mean, v_mean
     m3.metric("Dense Fog Hours (<500 m)", f"{dense_hours} hrs")
     m4.metric("Min Ensemble Visibility", f"{min_vis:.0f} m", f"At {peak_time}")
     st.markdown("---")
-    return is_fog
 
 
 def style_ax(ax):
@@ -396,11 +555,11 @@ tab_ecmwf = st.tabs(["EU ECMWF_ENS"])[0]
 
 with tab_ecmwf:
     with st.spinner(f"Aggregating ensemble members and generating forecast charts for {location_name}..."):
-        df = fetch_ecmwf_ensemble_51(st.session_state.lat, st.session_state.lon, DAYS, "ecmwf_ifs025")
+        df, api_err = fetch_ecmwf_ensemble_51(st.session_state.lat, st.session_state.lon, DAYS, "ecmwf_ifs025")
         df_pbl = fetch_ecmwf_ifs_pbl(st.session_state.lat, st.session_state.lon, DAYS)
 
         if df is None or df.empty:
-            st.error("Unable to compile ECMWF IFS Ensemble timeline matrices from the ensemble API.")
+            st.error(f"Unable to compile ECMWF IFS Ensemble timeline matrices: {api_err}")
         else:
             try:
                 t_cols = get_member_cols(df, "temperature_2m")
@@ -435,7 +594,7 @@ with tab_ecmwf:
                 v_p10 = vis_df.quantile(0.10, axis=1)
                 v_p90 = vis_df.quantile(0.90, axis=1)
 
-                is_fog = render_fog_summary(
+                render_fog_summary(
                     df["time"], t_mean, td_mean, rh_mean, ws_mean, pr_mean, v_mean, df_pbl
                 )
 
@@ -531,25 +690,6 @@ with tab_ecmwf:
                     st.pyplot(fig, clear_figure=True)
                 else:
                     st.info("PBL height data was not returned by ECMWF IFS for this location/horizon.")
-
-                st.markdown("---")
-                st.markdown("### Download Fog Warning")
-
-                fog_warning_csv = build_fog_warning_download(
-                    location_name=location_name,
-                    times=df["time"],
-                    v_mean=v_mean,
-                    is_fog=is_fog,
-                )
-
-                safe_filename = "".join(c if c.isalnum() else "_" for c in location_name.lower()).strip("_")
-                st.download_button(
-                    label="⬇️ Download Fog Warning",
-                    data=fog_warning_csv,
-                    file_name=f"fog_warning_{safe_filename}.csv",
-                    mime="text/csv",
-                    help="Download only the fog warning locations, times, categories and visibility.",
-                )
 
             except Exception as plot_error:
                 st.error(f"Failed to assemble ECMWF IFS Ensemble time-series charts: {plot_error}")
