@@ -22,3 +22,4 @@ cfgrib
 ecmwf-opendata
 openpyxl
 lxml
+plotly
