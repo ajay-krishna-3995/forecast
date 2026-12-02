@@ -201,7 +201,7 @@ def fetch_ecmwf_ifs_pbl(lat: float, lon: float, days: int = 10):
     last_error = "Unknown API error"
     for attempt in range(3):
         try:
-            response = requests.get(url, params=params, timeout=(10, 60))
+            response = requests.get(url, params=params, timeout=(20, 80))
             data = response.json()
 
             if response.status_code != 200:
