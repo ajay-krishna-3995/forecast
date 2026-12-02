@@ -1,0 +1,388 @@
+import io
+import re
+import time
+from calendar import monthrange
+from datetime import date, datetime, timedelta
+
+import pandas as pd
+import requests
+import streamlit as st
+from lxml import html
+
+# ----------------------------------------------------------------- Config
+st.set_page_config(page_title="Ogimet SYNOP Explorer", layout="wide")
+
+URL = "https://www.ogimet.com/cgi-bin/gsynres"
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+SHEET_HOURS = [3, 9, 12, 15, 21]
+TMIN_HOUR = 3
+FIELDS = ["T", "Td", "Hr", "Ta", "Tmax", "Tmin", "ddd", "ff", "P", "Prec", "Vis"]
+DEFAULT_COLS = [
+    "T", "Td", "Hr", "Ta", "Tmax", "Tmin", "ddd", "ff", "P",
+    "Prec", "Nt", "Nh", "Vis", "WW", "W1", "W2"
+]
+
+DATE_RE = re.compile(r"^(\d{2})/(\d{2})/(\d{4})$")
+TIME_RE = re.compile(r"^(\d{2}):(\d{2})$")
+BOTH_RE = re.compile(r"^(\d{2})/(\d{2})/(\d{4})\s+(\d{2}):(\d{2})$")
+PLACEHOLDER_RE = re.compile(r"^-+$")
+
+
+# ---------------------------------------------------------------- Parsing
+def canon(text):
+    t = re.sub(r"\s+", "", text).split("(")[0]
+    for name in ("Tmax", "Tmin", "Td", "Ta", "Hr", "ddd", "ff", "Prec",
+                 "Vis", "WW", "W1", "W2", "Date"):
+        if t.startswith(name):
+            return name
+    if t.startswith("P"):
+        return "P"
+    if t.startswith("N"):
+        return t if t in ("Nt", "Nh") else "N"
+    if t.startswith("T"):
+        return "T"
+    return t
+
+
+def find_table(tree):
+    for table in tree.iter("table"):
+        rows = table.xpath("./tr|./thead/tr|./tbody/tr|./tfoot/tr")
+        for r in rows:
+            cells = r.xpath("./td|./th")
+            if any(re.sub(r"\s+", "", c.text_content()).startswith("Tmin")
+                   for c in cells):
+                return rows, cells
+    return None, None
+
+
+def clean(s):
+    s = s.strip()
+    return "" if PLACEHOLDER_RE.match(s) else s
+
+
+def num(s):
+    s = clean(s)
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def parse_page(tree):
+    rows, head = find_table(tree)
+    if rows is None:
+        return None
+    cols = [canon(c.text_content()) for c in head]
+    cols = cols[cols.index("T"):] if "T" in cols else DEFAULT_COLS
+    idx = {}
+    for i, name in enumerate(cols):
+        idx.setdefault(name, i)
+
+    records = []
+    for tr in rows:
+        texts = [c.text_content().strip() for c in tr.xpath("./td|./th")]
+        dt, vals = None, None
+        for i, t in enumerate(texts):
+            m = BOTH_RE.match(t)
+            if m:
+                mo, d, y, hh, mi = map(int, m.groups())
+                dt, vals = datetime(y, mo, d, hh, mi), texts[i + 1:]
+                break
+            m = DATE_RE.match(t)
+            if m and i + 1 < len(texts) and TIME_RE.match(texts[i + 1]):
+                mo, d, y = map(int, m.groups())
+                hh, mi = map(int, TIME_RE.match(texts[i + 1]).groups())
+                dt, vals = datetime(y, mo, d, hh, mi), texts[i + 2:]
+                break
+        if dt is None:
+            continue
+        rec = {"dt": dt}
+        for name in FIELDS:
+            j = idx.get(name)
+            rec[name] = clean(vals[j]) if j is not None and j < len(vals) else ""
+        records.append(rec)
+    return records
+
+
+# --------------------------------------------------------------- Download
+def request_window(station, end_day, ndays, attempts=5):
+    params = {
+        "ind": station, "lang": "en", "decoded": "yes", "ndays": ndays,
+        "ano": end_day.year, "mes": f"{end_day.month:02d}",
+        "day": f"{end_day.day:02d}", "hora": "23",
+    }
+    for i in range(attempts):
+        try:
+            r = requests.get(URL, params=params, headers=HEADERS, timeout=90)
+            if r.status_code == 200:
+                records = parse_page(html.fromstring(r.content))
+                if records is not None:
+                    return records
+        except requests.RequestException:
+            pass
+        time.sleep(5 * (i + 1))
+    return None
+
+
+def window_options(c0, c1):
+    opts = []
+    if c1.month == 1:
+        feb1 = date(c1.year, 2, 1)
+        n = (feb1 - c0).days + 1
+        if n <= 32:
+            opts.append((feb1, n))
+    opts.append((c1, min(32, (c1 - c0).days + 2)))
+    return opts
+
+
+def missing_gaps(reports, c0, c1):
+    have = {dt.date() for dt in reports}
+    gaps, cur, d = [], None, c0
+    while d <= c1:
+        if d not in have:
+            cur = (cur[0], d) if cur else (d, d)
+        elif cur:
+            gaps.append(cur)
+            cur = None
+        d += timedelta(days=1)
+    if cur:
+        gaps.append(cur)
+    return gaps
+
+
+def fetch_days(station, c0, c1, reports, pause, depth=0):
+    gaps = [(c0, c1)]
+    for end_day, ndays in window_options(c0, c1):
+        records = request_window(station, end_day, ndays)
+        time.sleep(pause)
+        if records is None:
+            continue
+        for rec in records:
+            reports.setdefault(rec["dt"], rec)
+        gaps = missing_gaps(reports, c0, c1)
+        if not gaps:
+            return []
+    if depth == 0 and gaps and gaps != [(c0, c1)]:
+        left = []
+        for g0, g1 in gaps:
+            left += fetch_days(station, g0, g1, reports, pause, depth=1)
+        return left
+    return gaps
+
+
+def month_chunks(start, end):
+    y, m = start.year, start.month
+    while (y, m) <= (end.year, end.month):
+        first = date(y, m, 1)
+        last = date(y, m, monthrange(y, m)[1])
+        yield max(first, start), min(last, end)
+        m += 1
+        if m > 12:
+            m, y = 1, y + 1
+
+
+# --------------------------------------------------------- Data Processing
+def vis_m(s):
+    v = num(s)
+    return None if v is None else int(round(v * 1000))
+
+
+def build_dataframes(start, end, reports):
+    # 1. All Reports DataFrame
+    rep_rows = []
+    for dt in sorted(reports):
+        r = reports[dt]
+        row = {"Date": dt.strftime("%Y-%m-%d"), "Time_UTC": dt.strftime("%H:%M"), "Datetime": dt}
+        for k in FIELDS:
+            row[k] = num(r[k]) if k not in ("ddd", "Prec") else r[k]
+        rep_rows.append(row)
+    df_reports = pd.DataFrame(rep_rows)
+
+    # 2. Sheet Layout DataFrame
+    sheet_rows = []
+    day = start
+    while day <= end:
+        day_reports = [r for dt, r in reports.items() if dt.date() == day]
+
+        def rep(hour):
+            return reports.get(datetime(day.year, day.month, day.day, hour, 0))
+
+        vis_vals = [v for v in (num(r["Vis"]) for r in day_reports) if v is not None]
+        fog_lean = int(round(min(vis_vals) * 1000)) if vis_vals else None
+
+        r03 = rep(TMIN_HOUR)
+        tmin_val = num(r03["Tmin"]) if r03 else None
+        if tmin_val is None:
+            t_vals = [v for v in (num(r["T"]) for r in day_reports) if v is not None]
+            tmin_val = min(t_vals) if t_vals else None
+
+        row = {
+            "Date": day,
+            "Fog_Lean_MinVis_m": fog_lean,
+        }
+        for h in SHEET_HOURS:
+            r = rep(h)
+            row[f"Fog_{h}UTC_m"] = vis_m(r["Vis"]) if r else None
+
+        row["Temp_Lean_Tmin"] = tmin_val
+        for h in SHEET_HOURS:
+            r = rep(h)
+            row[f"Temp_{h}UTC"] = num(r["T"]) if r else None
+
+        sheet_rows.append(row)
+        day += timedelta(days=1)
+
+    df_sheet = pd.DataFrame(sheet_rows)
+    return df_sheet, df_reports
+
+
+@st.cache_data(show_spinner=False)
+def cached_fetch(station, start, end, pause):
+    chunks = list(month_chunks(start, end))
+    reports = {}
+    progress = st.progress(0, text="Starting download from Ogimet...")
+
+    for idx, (c0, c1) in enumerate(chunks):
+        progress.progress(
+            (idx) / len(chunks),
+            text=f"Downloading {c0.strftime('%Y-%m-%d')} to {c1.strftime('%Y-%m-%d')}..."
+        )
+        fetch_days(station, c0, c1, reports, pause)
+
+    progress.progress(1.0, text="Download complete!")
+    time.sleep(0.5)
+    progress.empty()
+
+    lo = datetime(start.year, start.month, start.day)
+    hi = datetime(end.year, end.month, end.day) + timedelta(days=1)
+    reports = {dt: r for dt, r in reports.items() if lo <= dt < hi}
+    gaps = missing_gaps(reports, start, end)
+    df_sheet, df_reports = build_dataframes(start, end, reports)
+    return df_sheet, df_reports, gaps
+
+
+# --------------------------------------------------------------- UI Layout
+st.title("🌦️ Ogimet Decoded SYNOP Visualizer")
+st.markdown("Fetch, visualize, and export daily visibility (fog) and temperature metrics from Ogimet.")
+
+with st.sidebar:
+    st.header("Query Parameters")
+    station_id = st.text_input(
+        "WMO Station / City Code",
+        value="42182",
+        help="5-digit WMO station code (e.g., 42182 for New Delhi/Safdarjung, 42492 for Patna)."
+    ).strip()
+
+    col1, col2 = st.columns(2)
+    with col1:
+        start_date = st.date_input("Start Date", value=date(2023, 12, 1))
+    with col2:
+        end_date = st.date_input("End Date", value=date(2024, 1, 15))
+
+    pause_sec = st.slider(
+        "Request Pause (seconds)",
+        min_value=2,
+        max_value=15,
+        value=5,
+        help="Delay between monthly requests to avoid Ogimet rate limits."
+    )
+
+    fetch_btn = st.button("Fetch & Visualize Data", type="primary", use_container_width=True)
+
+if fetch_btn:
+    if not station_id:
+        st.error("Please enter a valid WMO Station ID.")
+    elif start_date > end_date:
+        st.error("Start Date must be earlier than or equal to End Date.")
+    else:
+        df_sheet, df_reports, gaps = cached_fetch(station_id, start_date, end_date, pause_sec)
+        st.session_state["data"] = (df_sheet, df_reports, gaps, station_id, start_date, end_date)
+
+if "data" in st.session_state:
+    df_sheet, df_reports, gaps, st_id, s_dt, e_dt = st.session_state["data"]
+
+    if df_reports.empty:
+        st.warning(f"No SYNOP reports found for station **{st_id}** between **{s_dt}** and **{e_dt}**.")
+    else:
+        # Summary Metrics
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Total Reports", len(df_reports))
+        m2.metric("Days Covered", f"{len(df_sheet) - sum((g1 - g0).days + 1 for g0, g1 in gaps)} / {len(df_sheet)}")
+        min_vis = df_sheet["Fog_Lean_MinVis_m"].min()
+        m3.metric("Lowest Visibility", f"{int(min_vis)} m" if pd.notna(min_vis) else "N/A")
+        min_temp = df_sheet["Temp_Lean_Tmin"].min()
+        m4.metric("Lowest Temp (Tmin)", f"{min_temp:.1f} °C" if pd.notna(min_temp) else "N/A")
+
+        if gaps:
+            gap_strs = [f"{g0}" if g0 == g1 else f"{g0} to {g1}" for g0, g1 in gaps]
+            st.warning(f"⚠️ **Missing Data Gaps:** {', '.join(gap_strs)}")
+
+        # Tabs for Charts & Data
+        tab_vis, tab_temp, tab_sheet, tab_raw = st.tabs([
+            "🌫️ Visibility / Fog",
+            "🌡️ Temperature",
+            "📊 Sheet Summary Table",
+            "📄 All Raw Reports"
+        ])
+
+        with tab_vis:
+            st.subheader("Daily Minimum Visibility (Fog Lean) & Hourly Trends (metres)")
+            vis_cols = ["Fog_Lean_MinVis_m"] + [f"Fog_{h}UTC_m" for h in SHEET_HOURS]
+            selected_vis = st.multiselect(
+                "Select Visibility Series to Plot",
+                options=vis_cols,
+                default=["Fog_Lean_MinVis_m", "Fog_3UTC_m", "Fog_9UTC_m"]
+            )
+            if selected_vis:
+                chart_df = df_sheet.set_index("Date")[selected_vis]
+                st.line_chart(chart_df)
+
+        with tab_temp:
+            st.subheader("Daily Tmin (Temp Lean) & Hourly Temperature (°C)")
+            temp_cols = ["Temp_Lean_Tmin"] + [f"Temp_{h}UTC" for h in SHEET_HOURS]
+            selected_temp = st.multiselect(
+                "Select Temperature Series to Plot",
+                options=temp_cols,
+                default=["Temp_Lean_Tmin", "Temp_3UTC", "Temp_9UTC"]
+            )
+            if selected_temp:
+                chart_df = df_sheet.set_index("Date")[selected_temp]
+                st.line_chart(chart_df)
+
+        with tab_sheet:
+            st.subheader("Sheet Layout Data")
+            # Format Date as YYYYMMDD for display/export matching original script
+            export_sheet = df_sheet.copy()
+            export_sheet["Date"] = pd.to_datetime(export_sheet["Date"]).dt.strftime("%Y%m%d")
+            st.dataframe(export_sheet, use_container_width=True)
+
+            tag = f"{s_dt:%Y%m%d}_{e_dt:%Y%m%d}"
+            st.download_button(
+                label="⬇️ Download Sheet CSV",
+                data=export_sheet.to_csv(index=False).encode("utf-8"),
+                file_name=f"{st_id}_sheet_{tag}.csv",
+                mime="text/csv"
+            )
+
+        with tab_raw:
+            st.subheader("All Decoded SYNOP Reports")
+            export_reports = df_reports.drop(columns=["Datetime"]).copy()
+            export_reports["Date"] = pd.to_datetime(export_reports["Date"]).dt.strftime("%Y%m%d")
+            st.dataframe(export_reports, use_container_width=True)
+
+            tag = f"{s_dt:%Y%m%d}_{e_dt:%Y%m%d}"
+            st.download_button(
+                label="⬇️ Download All Reports CSV",
+                data=export_reports.to_csv(index=False).encode("utf-8"),
+                file_name=f"{st_id}_reports_{tag}.csv",
+                mime="text/csv"
+            )
