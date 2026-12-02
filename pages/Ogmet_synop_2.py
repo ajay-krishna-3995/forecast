@@ -1,13 +1,14 @@
-import io
 import re
 import time
 from calendar import monthrange
 from datetime import date, datetime, timedelta
 
 import pandas as pd
+import plotly.graph_objects as go
 import requests
 import streamlit as st
 from lxml import html
+from plotly.subplots import make_subplots
 
 # ----------------------------------------------------------------- Config
 st.set_page_config(page_title="Ogimet SYNOP Explorer", layout="wide")
@@ -21,7 +22,7 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-SHEET_HOURS = [0, 3, 6, 9, 12, 15,,18, 21]
+SHEET_HOURS = [0, 3, 6, 9, 12, 15, 18, 21]
 TMIN_HOUR = 3
 FIELDS = ["T", "Td", "Hr", "Ta", "Tmax", "Tmin", "ddd", "ff", "P", "Prec", "Vis"]
 DEFAULT_COLS = [
@@ -75,6 +76,17 @@ def num(s):
         return float(s)
     except ValueError:
         return None
+
+
+def parse_prec(s):
+    """Extract numeric rainfall in mm from strings like '2.4/6h' or '0.0'."""
+    s = clean(s)
+    if not s:
+        return 0.0
+    m = re.match(r"^([0-9]*\.?[0-9]+)", s)
+    if m:
+        return float(m.group(1))
+    return 0.0
 
 
 def parse_page(tree):
@@ -197,17 +209,24 @@ def vis_m(s):
 
 
 def build_dataframes(start, end, reports):
-    # 1. All Reports DataFrame
+    # 1. All Reports DataFrame (Unchanged structure)
     rep_rows = []
     for dt in sorted(reports):
         r = reports[dt]
-        row = {"Date": dt.strftime("%Y-%m-%d"), "Time_UTC": dt.strftime("%H:%M"), "Datetime": dt}
+        row = {
+            "Date": dt.strftime("%Y-%m-%d"),
+            "Time_UTC": dt.strftime("%H:%M"),
+            "Datetime": dt,
+            "Hour_UTC": dt.hour,
+            "Vis_m": vis_m(r["Vis"]),
+            "Prec_mm": parse_prec(r["Prec"]),
+        }
         for k in FIELDS:
             row[k] = num(r[k]) if k not in ("ddd", "Prec") else r[k]
         rep_rows.append(row)
     df_reports = pd.DataFrame(rep_rows)
 
-    # 2. Sheet Layout DataFrame
+    # 2. Sheet Layout DataFrame (Unchanged structure)
     sheet_rows = []
     day = start
     while day <= end:
@@ -253,7 +272,7 @@ def cached_fetch(station, start, end, pause):
 
     for idx, (c0, c1) in enumerate(chunks):
         progress.progress(
-            (idx) / len(chunks),
+            idx / len(chunks),
             text=f"Downloading {c0.strftime('%Y-%m-%d')} to {c1.strftime('%Y-%m-%d')}..."
         )
         fetch_days(station, c0, c1, reports, pause)
@@ -270,9 +289,107 @@ def cached_fetch(station, start, end, pause):
     return df_sheet, df_reports, gaps
 
 
+def build_combined_plot(df_plot, x_col, title_text, is_single_day=True):
+    """Build a 3-row synchronized Plotly figure for Visibility, Temp/RH, and Rainfall."""
+    fig = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.07,
+        row_heights=[0.42, 0.36, 0.22],
+        specs=[
+            [{"secondary_y": False}],
+            [{"secondary_y": True}],
+            [{"secondary_y": False}],
+        ],
+        subplot_titles=(
+            "Visibility (metres)",
+            "Temperature (°C) & Relative Humidity (%)",
+            "Rainfall / Precipitation (mm)"
+        )
+    )
+
+    # Row 1: Visibility
+    fig.add_trace(
+        go.Scatter(
+            x=df_plot[x_col],
+            y=df_plot["Vis_m"],
+            name="Visibility (m)",
+            mode="lines+markers",
+            line=dict(color="#1f77b4", width=2.5),
+            marker=dict(size=7),
+            connectgaps=True,
+        ),
+        row=1, col=1
+    )
+
+    # Row 2 (Left Y): Temperature
+    fig.add_trace(
+        go.Scatter(
+            x=df_plot[x_col],
+            y=df_plot["T"],
+            name="Temperature (°C)",
+            mode="lines+markers",
+            line=dict(color="#d62728", width=2.5),
+            marker=dict(size=7),
+            connectgaps=True,
+        ),
+        row=2, col=1, secondary_y=False
+    )
+
+    # Row 2 (Right Y): Relative Humidity
+    fig.add_trace(
+        go.Scatter(
+            x=df_plot[x_col],
+            y=df_plot["Hr"],
+            name="Rel. Humidity (%)",
+            mode="lines+markers",
+            line=dict(color="#2ca02c", width=2, dash="dot"),
+            marker=dict(size=6),
+            connectgaps=True,
+        ),
+        row=2, col=1, secondary_y=True
+    )
+
+    # Row 3: Rainfall
+    fig.add_trace(
+        go.Bar(
+            x=df_plot[x_col],
+            y=df_plot["Prec_mm"],
+            name="Rainfall (mm)",
+            marker_color="#17becf",
+        ),
+        row=3, col=1
+    )
+
+    fig.update_layout(
+        title=title_text,
+        height=720,
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="right", x=1),
+        margin=dict(l=60, r=60, t=80, b=40),
+    )
+
+    fig.update_yaxes(title_text="Visibility (m)", row=1, col=1)
+    fig.update_yaxes(title_text="Temp (°C)", row=2, col=1, secondary_y=False)
+    fig.update_yaxes(title_text="RH (%)", range=[0, 105], row=2, col=1, secondary_y=True)
+    fig.update_yaxes(title_text="Rain (mm)", rangemode="tozero", row=3, col=1)
+
+    if is_single_day:
+        fig.update_xaxes(
+            title_text="Time (UTC)",
+            type="category",
+            row=3, col=1
+        )
+    else:
+        fig.update_xaxes(title_text="Date & Time (UTC)", row=3, col=1)
+
+    return fig
+
+
 # --------------------------------------------------------------- UI Layout
 st.title("🌦️ Ogimet Decoded SYNOP Visualizer")
-st.markdown("Fetch, visualize, and export daily visibility (fog) and temperature metrics from Ogimet.")
+st.markdown("Fetch, visualize, and export daily visibility (fog), temperature, humidity, and rainfall metrics.")
 
 with st.sidebar:
     st.header("Query Parameters")
@@ -326,41 +443,59 @@ if "data" in st.session_state:
             gap_strs = [f"{g0}" if g0 == g1 else f"{g0} to {g1}" for g0, g1 in gaps]
             st.warning(f"⚠️ **Missing Data Gaps:** {', '.join(gap_strs)}")
 
-        # Tabs for Charts & Data
-        tab_vis, tab_temp, tab_sheet, tab_raw = st.tabs([
-            "🌫️ Visibility / Fog",
-            "🌡️ Temperature",
+        # Tabs
+        tab_plot, tab_sheet, tab_raw = st.tabs([
+            "📈 Combined Weather Plot",
             "📊 Sheet Summary Table",
             "📄 All Raw Reports"
         ])
 
-        with tab_vis:
-            st.subheader("Daily Minimum Visibility (Fog Lean) & Hourly Trends (metres)")
-            vis_cols = ["Fog_Lean_MinVis_m"] + [f"Fog_{h}UTC_m" for h in SHEET_HOURS]
-            selected_vis = st.multiselect(
-                "Select Visibility Series to Plot",
-                options=vis_cols,
-                default=["Fog_Lean_MinVis_m", "Fog_3UTC_m", "Fog_9UTC_m"]
+        with tab_plot:
+            view_mode = st.radio(
+                "Plot Mode",
+                options=["Single Day (00 to 21 UTC)", "Full Date Range (Continuous)"],
+                horizontal=True
             )
-            if selected_vis:
-                chart_df = df_sheet.set_index("Date")[selected_vis]
-                st.line_chart(chart_df)
 
-        with tab_temp:
-            st.subheader("Daily Tmin (Temp Lean) & Hourly Temperature (°C)")
-            temp_cols = ["Temp_Lean_Tmin"] + [f"Temp_{h}UTC" for h in SHEET_HOURS]
-            selected_temp = st.multiselect(
-                "Select Temperature Series to Plot",
-                options=temp_cols,
-                default=["Temp_Lean_Tmin", "Temp_3UTC", "Temp_9UTC"]
-            )
-            if selected_temp:
-                chart_df = df_sheet.set_index("Date")[selected_temp]
-                st.line_chart(chart_df)
+            # Filter to the standard 3-hourly SYNOP slots: 0, 3, 6, 9, 12, 15, 18, 21 UTC
+            df_synop_slots = df_reports[df_reports["Hour_UTC"].isin(SHEET_HOURS)].copy()
+
+            if view_mode == "Single Day (00 to 21 UTC)":
+                available_days = sorted(df_synop_slots["Date"].unique())
+                selected_day = st.select_slider(
+                    "Select Date to Inspect Diurnal Cycle",
+                    options=available_days,
+                    value=available_days[0]
+                )
+
+                # Reindex across all 8 UTC hours so missing hours show cleanly on the X-axis
+                day_df = df_synop_slots[df_synop_slots["Date"] == selected_day].copy()
+                template = pd.DataFrame({
+                    "Hour_UTC": SHEET_HOURS,
+                    "UTC_Label": [f"{h:02d}:00 UTC" for h in SHEET_HOURS]
+                })
+                day_merged = pd.merge(template, day_df, on="Hour_UTC", how="left")
+                day_merged["Prec_mm"] = day_merged["Prec_mm"].fillna(0.0)
+
+                fig = build_combined_plot(
+                    day_merged,
+                    x_col="UTC_Label",
+                    title_text=f"Station {st_id} — Diurnal Weather Profile ({selected_day})",
+                    is_single_day=True
+                )
+                st.plotly_chart(fig, use_container_width=True)
+
+            else:
+                fig = build_combined_plot(
+                    df_synop_slots,
+                    x_col="Datetime",
+                    title_text=f"Station {st_id} — Combined 3-Hourly Weather ({s_dt} to {e_dt})",
+                    is_single_day=False
+                )
+                st.plotly_chart(fig, use_container_width=True)
 
         with tab_sheet:
             st.subheader("Sheet Layout Data")
-            # Format Date as YYYYMMDD for display/export matching original script
             export_sheet = df_sheet.copy()
             export_sheet["Date"] = pd.to_datetime(export_sheet["Date"]).dt.strftime("%Y%m%d")
             st.dataframe(export_sheet, use_container_width=True)
@@ -375,7 +510,7 @@ if "data" in st.session_state:
 
         with tab_raw:
             st.subheader("All Decoded SYNOP Reports")
-            export_reports = df_reports.drop(columns=["Datetime"]).copy()
+            export_reports = df_reports.drop(columns=["Datetime", "Hour_UTC", "Vis_m", "Prec_mm"]).copy()
             export_reports["Date"] = pd.to_datetime(export_reports["Date"]).dt.strftime("%Y%m%d")
             st.dataframe(export_reports, use_container_width=True)
 
