@@ -21,7 +21,7 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-SHEET_HOURS = [3, 9, 12, 15, 21]
+SHEET_HOURS = [0, 3, 6, 9, 12, 15,,18, 21]
 TMIN_HOUR = 3
 FIELDS = ["T", "Td", "Hr", "Ta", "Tmax", "Tmin", "ddd", "ff", "P", "Prec", "Vis"]
 DEFAULT_COLS = [
