@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -54,19 +55,75 @@ FOG_SEVERITY_RANK = {
     "Very Dense Fog": 4,
 }
 
-# 10-Year Amritsar Climatology Benchmarks (Sections 4, 5, 6)
-AMRITSAR_CLIMO = {
-    "pre_morning_utc_hours": (18, 19, 20, 21),
-    "pre_morning_rh": 95.0,
-    "pre_morning_spread": 0.8,
-    "pre_morning_pressure": 1018.1,
-    "dense_spread": 0.4,
-    "dense_rh": 97.0,
-    "dense_wind": 2.06,
-    "very_dense_wind": 1.56,
-    "ridge_pressure": 1018.0,
-    "fullday_t_median": 9.8,
+# Embedded calibrated model from amritsar_era5_logreg_weights.json (fallback if file not on disk)
+AMRITSAR_EMBEDDED_MODEL = {
+    "station": "Amritsar (42071)",
+    "lat": 31.634,
+    "lon": 74.872,
+    "utc_slots": [3, 6, 9, 12, 15, 18, 21],
+    "seasons_trained": [
+        "2016-2017", "2017-2018", "2018-2019", "2019-2020", "2020-2021",
+        "2021-2022", "2022-2023", "2023-2024", "2024-2025", "2025-2026",
+    ],
+    "overall_roc_auc": 0.9368,
+    "brier_skill_score_pct": 50.62,
+    "features": [
+        "relative_humidity_2m",
+        "dew_point_2m",
+        "era5_ttd",
+        "wind_speed_10m",
+        "era5_wind_u",
+        "era5_wind_v",
+        "era5_wnw_align",
+        "pressure_msl",
+        "era5_p_tendency_3h",
+        "era5_rain_3h",
+        "era5_cooling_6h",
+        "cloud_cover",
+        "soil_moisture_0_to_7cm",
+        "hour_sin",
+        "hour_cos",
+        "obs_fog_prev_slot",
+        "climo_logodds",
+    ],
+    "raw_weights": [
+        0.101792,
+        -0.158096,
+        -0.279019,
+        -0.357264,
+        -0.021549,
+        0.33089,
+        0.231416,
+        -0.007574,
+        -0.244329,
+        -0.062979,
+        -0.054786,
+        -0.001791,
+        -14.431158,
+        0.432014,
+        -0.475597,
+        3.231697,
+        0.096602,
+    ],
+    "raw_intercept": 5.70698,
 }
+
+
+@st.cache_data
+def load_amritsar_model(json_path: str = "amritsar_era5_logreg_weights.json") -> dict:
+    candidate_paths = [
+        json_path,
+        os.path.join(os.path.dirname(__file__), json_path) if "__file__" in globals() else json_path,
+        "/Users/ajaykrishna.s@zomato.com/Amristar/amritsar_era5_logreg_weights.json",
+    ]
+    for path in candidate_paths:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+    return AMRITSAR_EMBEDDED_MODEL
+
+
+AMRITSAR_MODEL = load_amritsar_model()
 
 
 @st.cache_data
@@ -85,7 +142,7 @@ CONFIG = load_config()
 MAJOR_CITIES = CONFIG["major_cities"]
 
 valid_initial_cities = [city for city, coords in MAJOR_CITIES.items() if coords]
-first_city = "Amritsar" if "Amritsar" in valid_initial_cities else valid_initial_cities[0]
+first_city = "Amritsar" if "Amritsar" in valid_initial_cities else (valid_initial_cities[0] if valid_initial_cities else "Mumbai")
 default_lat, default_lon = MAJOR_CITIES.get(first_city, [31.634, 74.872])
 
 if "lat" not in st.session_state:
@@ -107,16 +164,12 @@ def find_matched_city(lat: float, lon: float) -> str:
     return "Custom Location"
 
 
-def degrees_to_cardinal(deg: float) -> str:
-    dirs = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
-            "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
-    idx = int((deg + 11.25) / 22.5) % 16
-    return dirs[idx]
-
-
 def format_ordinal_date(ts: pd.Timestamp) -> str:
     day = ts.day
-    suffix = "th" if 11 <= (day % 100) <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+    if 11 <= (day % 100) <= 13:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
     return f"{day}{suffix} {ts.strftime('%B')}"
 
 
@@ -150,7 +203,7 @@ def get_member_cols(df: pd.DataFrame, variable: str) -> list:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_ecmwf_ensemble_51(lat: float, lon: float, days: int = 10, model: str = "ecmwf_ifs025"):
-    """Fetch ensemble forecast variables including Mean Sea Level Pressure & Wind Direction."""
+    """Fetch ensemble forecast variables including MSLP & wind direction."""
     url = "https://ensemble-api.open-meteo.com/v1/ensemble"
     params = {
         "latitude": lat,
@@ -206,7 +259,6 @@ def fetch_ecmwf_ensemble_51(lat: float, lon: float, days: int = 10, model: str =
                         if df["time"].isna().any():
                             last_error = "Ensemble API returned invalid time values"
                         else:
-                            # Also attach UTC timestamps for 18:00-21:00 UTC pre-morning checks
                             utc_offset_sec = data.get("utc_offset_seconds", 0)
                             df["time_utc"] = df["time"] - pd.to_timedelta(utc_offset_sec, unit="s")
                             return df, None
@@ -219,14 +271,15 @@ def fetch_ecmwf_ensemble_51(lat: float, lon: float, days: int = 10, model: str =
     return None, last_error
 
 
-@st.cache_data(ttl=1800, show_spinner="Fetching PBL height from ECMWF IFS...")
+@st.cache_data(ttl=1800, show_spinner="Fetching PBL height & soil moisture from ECMWF IFS...")
 def fetch_ecmwf_ifs_pbl(lat: float, lon: float, days: int = 10):
+    """Fetch PBL height & topsoil moisture separately so failure never blocks ensemble charts."""
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
         "latitude": lat,
         "longitude": lon,
         "models": "ecmwf_ifs",
-        "hourly": ["boundary_layer_height"],
+        "hourly": ["boundary_layer_height", "soil_moisture_0_to_7cm"],
         "forecast_days": days,
         "timezone": "auto",
     }
@@ -281,8 +334,7 @@ def compute_ensemble_visibility(df: pd.DataFrame) -> pd.DataFrame:
     vis_m = 6000.0 * np.exp(-0.085 * np.maximum(rh_arr - 70.0, 0.0)) * (1.0 + 1.4 * dp_spread)
 
     # High-pressure subsidence damping (>= 1018 hPa favors radiation fog persistence)
-    pressure_factor = np.where(p_arr >= 1018.0, 0.88, 1.0)
-    vis_m *= pressure_factor
+    vis_m *= np.where(p_arr >= 1018.0, 0.88, 1.0)
 
     wind_factor = np.where(ws_ms > 2.5, 1.0 + 0.45 * (ws_ms - 2.5), 1.0)
     vis_m *= wind_factor
@@ -295,10 +347,121 @@ def compute_ensemble_visibility(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(vis_m, columns=vis_cols, index=df.index)
 
 
+def compute_amritsar_ml_probabilities(
+    df: pd.DataFrame,
+    df_pbl: pd.DataFrame | None,
+    model_cfg: dict,
+) -> pd.DataFrame:
+    """
+    Applies the 10-year calibrated Amritsar Logistic Regression model
+    (amritsar_era5_logreg_weights.json) across all 51 ECMWF ensemble members.
+    """
+    t_cols = get_member_cols(df, "temperature_2m")
+    td_cols = get_member_cols(df, "dew_point_2m")
+    rh_cols = get_member_cols(df, "relative_humidity_2m")
+    ws_cols = get_member_cols(df, "wind_speed_10m")
+    wd_cols = get_member_cols(df, "wind_direction_10m")
+    pr_cols = get_member_cols(df, "precipitation")
+    cc_cols = get_member_cols(df, "cloud_cover")
+    p_cols = get_member_cols(df, "pressure_msl")
+
+    n_hours = len(df)
+    n_members = len(t_cols)
+
+    t_arr = df[t_cols].to_numpy(dtype=float)
+    td_arr = df[td_cols].to_numpy(dtype=float)
+    rh_arr = df[rh_cols].to_numpy(dtype=float)
+    ws_ms = df[ws_cols].to_numpy(dtype=float) / 3.6
+    pr_arr = df[pr_cols].to_numpy(dtype=float)
+    cc_arr = df[cc_cols].to_numpy(dtype=float)
+    p_arr = df[p_cols].to_numpy(dtype=float)
+
+    if wd_cols and len(wd_cols) == n_members:
+        wd_deg = df[wd_cols].to_numpy(dtype=float)
+    else:
+        wd_deg = np.full((n_hours, n_members), 280.0, dtype=float)
+
+    # Engineered physical features matching training pipeline
+    ttd_arr = t_arr - td_arr
+    wd_rad = np.deg2rad(wd_deg)
+    wind_u = -ws_ms * np.sin(wd_rad)
+    wind_v = -ws_ms * np.cos(wd_rad)
+    wnw_align = np.cos(np.deg2rad(wd_deg - 280.0))
+
+    p_tend_3h = pd.DataFrame(p_arr).diff(3).fillna(0.0).to_numpy(dtype=float)
+    rain_3h = pd.DataFrame(pr_arr).rolling(3, min_periods=1).sum().to_numpy(dtype=float)
+    cooling_6h = (pd.DataFrame(t_arr).shift(6) - pd.DataFrame(t_arr)).fillna(0.0).to_numpy(dtype=float)
+
+    # Topsoil moisture (from ECMWF IFS deterministic feed if available, else Amritsar winter median 0.22)
+    if df_pbl is not None and not df_pbl.empty and "soil_moisture_0_to_7cm" in df_pbl.columns:
+        sm_series = (
+            df_pbl.set_index("time")["soil_moisture_0_to_7cm"]
+            .reindex(df["time"])
+            .ffill()
+            .bfill()
+            .fillna(0.22)
+            .to_numpy(dtype=float)
+        )
+        soil_moist = np.repeat(sm_series[:, None], n_members, axis=1)
+    else:
+        soil_moist = np.full((n_hours, n_members), 0.22, dtype=float)
+
+    # Diurnal UTC cycle
+    hour_utc = df["time_utc"].dt.hour.to_numpy(dtype=float)
+    hour_rad = 2.0 * np.pi * hour_utc / 24.0
+    hour_sin = np.repeat(np.sin(hour_rad)[:, None], n_members, axis=1)
+    hour_cos = np.repeat(np.cos(hour_rad)[:, None], n_members, axis=1)
+
+    # Monthly Amritsar baseline climatological fog prior
+    month_arr = df["time_utc"].dt.month.to_numpy()
+    monthly_rate_map = {11: 0.36, 12: 0.56, 1: 0.62, 2: 0.28}
+    base_rates = np.array([monthly_rate_map.get(int(m), 0.12) for m in month_arr], dtype=float)
+    climo_logodds = np.repeat(np.log(base_rates / (1.0 - base_rates))[:, None], n_members, axis=1)
+
+    # Sequential inference over time so `obs_fog_prev_slot` (3-hr persistence lag) propagates dynamically
+    weights = np.array(model_cfg["raw_weights"], dtype=float)
+    intercept = float(model_cfg["raw_intercept"])
+
+    probs = np.zeros((n_hours, n_members), dtype=float)
+    for idx in range(n_hours):
+        if idx >= 3:
+            prev_fog_state = (probs[idx - 3] >= 0.50).astype(float)
+        elif idx > 0:
+            prev_fog_state = (probs[idx - 1] >= 0.50).astype(float)
+        else:
+            prev_fog_state = np.zeros(n_members, dtype=float)
+
+        # Feature vector aligned strictly to model_cfg["features"]
+        X_step = np.column_stack([
+            rh_arr[idx],
+            td_arr[idx],
+            ttd_arr[idx],
+            ws_ms[idx],
+            wind_u[idx],
+            wind_v[idx],
+            wnw_align[idx],
+            p_arr[idx],
+            p_tend_3h[idx],
+            rain_3h[idx],
+            cooling_6h[idx],
+            cc_arr[idx],
+            soil_moist[idx],
+            hour_sin[idx],
+            hour_cos[idx],
+            prev_fog_state,
+            climo_logodds[idx],
+        ])
+        z = np.clip(X_step @ weights + intercept, -30.0, 30.0)
+        probs[idx] = 1.0 / (1.0 + np.exp(-z))
+
+    prob_cols = [col.replace("temperature_2m", "fog_prob") for col in t_cols]
+    return pd.DataFrame(probs * 100.0, columns=prob_cols, index=df.index)
+
+
 def classify_hourly_fog(rh: float, t: float, td: float, ws: float, pr: float, vis_m: float, p_msl: float = 1018.0) -> str:
     is_fog = (
-        rh > 92.0
-        and (t - td) <= 1.2
+        rh > 95.0
+        and (t - td) <= 0.8
         and ws < 2.5
         and pr < 0.1
         and vis_m < 1000.0
@@ -309,95 +472,9 @@ def classify_hourly_fog(rh: float, t: float, td: float, ws: float, pr: float, vi
         return "Very Dense Fog"
     if vis_m < 200.0 or (rh >= 97.0 and (t - td) <= 0.4 and ws <= 2.06 and p_msl >= 1018.0):
         return "Dense Fog"
-    if vis_m < 500.0 or (rh >= 95.0 and (t - td) <= 0.8):
+    if vis_m < 500.0:
         return "Moderate Fog"
     return "Shallow Fog"
-
-
-def evaluate_amritsar_climatology(df, t_mean, td_mean, rh_mean, ws_mean, pr_mean, p_mean, wd_mean, v_mean):
-    """Compute Amritsar-specific 10-year calibrated warning & precursor metrics."""
-    spread = t_mean - td_mean
-
-    # 1. Pre-Morning Trigger Window (18:00 - 21:00 UTC prior night)
-    pre_mask = df["time_utc"].dt.hour.isin(AMRITSAR_CLIMO["pre_morning_utc_hours"])
-    pre_df = df[pre_mask].copy()
-    pre_df["rh"] = rh_mean[pre_mask]
-    pre_df["spread"] = spread[pre_mask]
-    pre_df["ws"] = ws_mean[pre_mask]
-    pre_df["p_msl"] = p_mean[pre_mask]
-    pre_df["wd"] = wd_mean[pre_mask]
-
-    pre_trigger = (
-        (pre_df["rh"] >= AMRITSAR_CLIMO["pre_morning_rh"])
-        & (pre_df["spread"] <= AMRITSAR_CLIMO["pre_morning_spread"])
-        & (pre_df["ws"] <= 1.0)
-        & (pre_df["p_msl"] >= AMRITSAR_CLIMO["pre_morning_pressure"])
-    )
-    pre_trigger_nights = int(pre_df.loc[pre_trigger, "time_utc"].dt.date.nunique())
-
-    # 2. Amritsar Category Classification (Section 6 thresholds)
-    cats = [
-        classify_hourly_fog(rh, t, td, ws, pr, v, p)
-        for rh, t, td, ws, pr, v, p in zip(rh_mean, t_mean, td_mean, ws_mean, pr_mean, v_mean, p_mean)
-    ]
-    cat_series = pd.Series(cats, index=df.index)
-
-    vd_hrs = int((cat_series == "Very Dense Fog").sum())
-    d_hrs = int((cat_series == "Dense Fog").sum())
-    m_hrs = int((cat_series == "Moderate Fog").sum())
-    s_hrs = int((cat_series == "Shallow Fog").sum())
-
-    # 3. Event Regime Match (Section 5: Full-Day vs Continuous Multi-Day vs Isolated)
-    fog_mask = cat_series != "No FOG"
-    daily_fog_hrs = fog_mask.groupby(df["time"].dt.date).sum()
-    fog_days = int((daily_fog_hrs >= 2).sum())
-    full_day_candidate = (
-        (daily_fog_hrs >= 10).any()
-        and (t_mean[fog_mask].median() <= 10.5 if fog_mask.any() else False)
-        and (p_mean[fog_mask].median() >= 1018.2 if fog_mask.any() else False)
-    )
-
-    if full_day_candidate:
-        expected_regime = "Full-Day Persistent Fog (T~9.8°C, P≥1018.5 hPa)"
-    elif fog_days >= 2:
-        expected_regime = f"Continuous Multi-Day Fog ({fog_days} days)"
-    elif fog_days == 1:
-        expected_regime = "Isolated Single-Day Fog"
-    else:
-        expected_regime = "No Fog Regime"
-
-    # Dominant wind direction during highest risk hours
-    ref_mask = fog_mask if fog_mask.any() else pre_mask
-    dom_deg = float(wd_mean[ref_mask].median()) if ref_mask.any() else float(wd_mean.median())
-    dom_dir = degrees_to_cardinal(dom_deg)
-    favorable_wind = dom_dir in {"W", "WNW", "NW", "WSW"}
-
-    # Render Amritsar Warning Banner
-    st.markdown("### 🚨 Amritsar Calibrated Fog Warning (10-Year Climatology Engine)")
-    if vd_hrs > 0 or d_hrs >= 2:
-        st.error(
-            f"🔴 **AMRITSAR HIGH-IMPACT FOG WARNING:** **{vd_hrs} hrs Very Dense** (<50 m) & "
-            f"**{d_hrs} hrs Dense Fog** (<200 m) forecasted. Mean MSL Pressure: **{p_mean.mean():.1f} hPa** "
-            f"(ridge threshold ≥1018.1 hPa), dominant wind **{dom_dir}** ({'favorable IGP trajectory' if favorable_wind else 'cross-flow'}). "
-            f"Pre-morning 18–21 UTC trigger met on **{pre_trigger_nights} night(s)**."
-        )
-    elif m_hrs > 0 or pre_trigger_nights > 0:
-        st.warning(
-            f"🟠 **AMRITSAR MORNING FOG WATCH:** **{m_hrs} hrs Moderate** & **{s_hrs} hrs Shallow Fog** projected. "
-            f"18:00–21:00 UTC pre-fog threshold (RH ≥95%, T–Td ≤0.8°C, P ≥1018.1 hPa) triggered on **{pre_trigger_nights} night(s)**."
-        )
-    else:
-        st.success(
-            f"🟢 **AMRITSAR LOW FOG RISK:** Sub-threshold conditions (Median T–Td: **{spread.median():.2f}°C**, "
-            f"Mean Pressure: **{p_mean.mean():.1f} hPa**, Wind: **{dom_dir}**)."
-        )
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Amritsar Event Regime", expected_regime.split(" (")[0])
-    c2.metric("18–21 UTC Precursor Nights", f"{pre_trigger_nights} nights", "Target: RH≥95%, P≥1018.1")
-    c3.metric("Dense / Very Dense Hrs", f"{d_hrs + vd_hrs} hrs", f"Mod: {m_hrs}h | Shal: {s_hrs}h")
-    c4.metric("Mean MSLP & Wind Dir", f"{p_mean.mean():.1f} hPa", f"Dir: {dom_dir} ({dom_deg:.0f}°)")
-    st.markdown("---")
 
 
 def compute_daily_region_fog(region_name: str, lat: float, lon: float, days: int) -> dict:
@@ -429,6 +506,7 @@ def compute_daily_region_fog(region_name: str, lat: float, lon: float, days: int
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def generate_fog_pattern_excel(days: int = 7) -> bytes:
+    """Build the multi-city Fog Pattern Excel sheet matching the requested template."""
     with ThreadPoolExecutor(max_workers=6) as executor:
         futures = [
             executor.submit(compute_daily_region_fog, region, coords[0], coords[1], days)
@@ -579,6 +657,56 @@ if "fog_report_xlsx" in st.session_state:
 
 
 # ================= MAIN DASHBOARD =================
+def render_amritsar_ml_warning(df, prob_df, v_mean, p_mean, t_mean, td_mean, rh_mean, ws_mean):
+    """Render calibrated ML fog warning & metrics using amritsar_era5_logreg_weights.json."""
+    prob_mean = prob_df.mean(axis=1)
+    prob_p90 = prob_df.quantile(0.90, axis=1)
+    member_agree_pct = (prob_df >= 50.0).mean(axis=1) * 100.0
+
+    peak_idx = prob_mean.idxmax()
+    peak_prob = float(prob_mean.loc[peak_idx])
+    peak_p90 = float(prob_p90.loc[peak_idx])
+    peak_time = df["time"].loc[peak_idx].strftime("%b %d %H:%M")
+    peak_agree = float(member_agree_pct.loc[peak_idx])
+
+    high_risk_hrs = int((prob_mean >= 50.0).sum())
+    severe_risk_hrs = int(((prob_mean >= 70.0) & (v_mean < 500.0)).sum())
+
+    # Pre-morning 18:00–21:00 UTC check
+    pre_mask = df["time_utc"].dt.hour.isin([18, 19, 20, 21])
+    pre_prob_max = float(prob_mean[pre_mask].max()) if pre_mask.any() else 0.0
+
+    st.markdown(
+        f"### 🎯 Amritsar Calibrated ML Fog Warning "
+        f"(10-Yr ERA5 Logistic Regression | AUC `{AMRITSAR_MODEL['overall_roc_auc']}`, BSS `+{AMRITSAR_MODEL['brier_skill_score_pct']}%`)"
+    )
+
+    if severe_risk_hrs >= 2 or peak_prob >= 75.0:
+        st.error(
+            f"🔴 **AMRITSAR DENSE FOG WARNING (ML Prob: {peak_prob:.1f}%, P90: {peak_p90:.1f}%):** "
+            f"Peak risk at **{peak_time}** with **{peak_agree:.0f}%** of ECMWF ensemble members ≥50% probability. "
+            f"**{high_risk_hrs} hrs** above 50% fog threshold (MSLP mean: **{p_mean.mean():.1f} hPa**)."
+        )
+    elif high_risk_hrs >= 1 or peak_prob >= 45.0:
+        st.warning(
+            f"🟠 **AMRITSAR FOG WATCH (Peak ML Prob: {peak_prob:.1f}%):** "
+            f"**{high_risk_hrs} hrs** exceed 50% calibrated fog probability (peak around **{peak_time}**, "
+            f"18–21 UTC precursor max: **{pre_prob_max:.1f}%**)."
+        )
+    else:
+        st.success(
+            f"🟢 **AMRITSAR LOW ML FOG RISK (Peak Prob: {peak_prob:.1f}%):** "
+            f"Calibrated model remains below 45% across the {DAYS}-day horizon (Mean MSLP: **{p_mean.mean():.1f} hPa**)."
+        )
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Peak Calibrated Fog Prob", f"{peak_prob:.1f}%", f"P90: {peak_p90:.1f}% at {peak_time}")
+    c2.metric("Ensemble Member Agreement", f"{peak_agree:.0f}%", "Members ≥ 50% Prob")
+    c3.metric("High-Risk Fog Hours (≥50%)", f"{high_risk_hrs} hrs", f"Severe (<500m): {severe_risk_hrs} hrs")
+    c4.metric("Mean MSL Pressure", f"{p_mean.mean():.1f} hPa", f"18–21 UTC Precursor: {pre_prob_max:.0f}%")
+    st.markdown("---")
+
+
 def render_fog_summary(times, t_mean, td_mean, rh_mean, ws_mean, pr_mean, p_mean, v_mean, df_pbl):
     is_fog = (
         (rh_mean > 95.0)
@@ -684,7 +812,6 @@ with tab_ecmwf:
                 rh_cols = get_member_cols(df, "relative_humidity_2m")
                 pr_cols = get_member_cols(df, "precipitation")
                 ws_cols = get_member_cols(df, "wind_speed_10m")
-                wd_cols = get_member_cols(df, "wind_direction_10m")
                 cc_cols = get_member_cols(df, "cloud_cover")
                 p_cols = get_member_cols(df, "pressure_msl")
 
@@ -704,16 +831,6 @@ with tab_ecmwf:
                 ws_p10 = ws_df.quantile(0.10, axis=1)
                 ws_p90 = ws_df.quantile(0.90, axis=1)
 
-                # Vector-averaged wind direction across ensemble members
-                if wd_cols:
-                    wd_rad = np.deg2rad(df[wd_cols].to_numpy(dtype=float))
-                    wd_mean = pd.Series(
-                        (np.rad2deg(np.arctan2(np.sin(wd_rad).mean(axis=1), np.cos(wd_rad).mean(axis=1))) + 360) % 360,
-                        index=df.index,
-                    )
-                else:
-                    wd_mean = pd.Series(270.0, index=df.index)
-
                 p_mean = df[p_cols].mean(axis=1)
                 p_p10 = df[p_cols].quantile(0.10, axis=1)
                 p_p90 = df[p_cols].quantile(0.90, axis=1)
@@ -727,15 +844,36 @@ with tab_ecmwf:
                 v_p10 = vis_df.quantile(0.10, axis=1)
                 v_p90 = vis_df.quantile(0.90, axis=1)
 
-                # Amritsar-Specific Warning Block (Computed exclusively for Amritsar)
-                if is_amritsar_node(st.session_state.lat, st.session_state.lon, selected_city):
-                    evaluate_amritsar_climatology(
-                        df, t_mean, td_mean, rh_mean, ws_mean, pr_mean, p_mean, wd_mean, v_mean
+                is_amritsar = is_amritsar_node(st.session_state.lat, st.session_state.lon, selected_city)
+                prob_df = None
+                if is_amritsar:
+                    prob_df = compute_amritsar_ml_probabilities(df, df_pbl, AMRITSAR_MODEL)
+                    render_amritsar_ml_warning(
+                        df, prob_df, v_mean, p_mean, t_mean, td_mean, rh_mean, ws_mean
                     )
 
                 render_fog_summary(
                     df["time"], t_mean, td_mean, rh_mean, ws_mean, pr_mean, p_mean, v_mean, df_pbl
                 )
+
+                if is_amritsar and prob_df is not None:
+                    prob_mean = prob_df.mean(axis=1)
+                    prob_p10 = prob_df.quantile(0.10, axis=1)
+                    prob_p90 = prob_df.quantile(0.90, axis=1)
+
+                    st.markdown("#### Amritsar Calibrated ML Fog Probability (10-Yr ERA5 Logistic Regression)")
+                    fig, ax = plt.subplots(figsize=(12, 4))
+                    fig.patch.set_alpha(0)
+                    style_ax(ax)
+                    ax.fill_between(df["time"], prob_p10, prob_p90, color="#f43f5e", alpha=0.20, label="Ensemble Prob P10–P90")
+                    ax.plot(df["time"], prob_mean, color="#f43f5e", linewidth=2.2, label="Calibrated Mean Fog Probability (%)")
+                    ax.axhline(50, color="#facc15", linestyle="--", label="Fog Warning Threshold (50%)")
+                    ax.axhline(75, color="#ef4444", linestyle=":", label="Dense Fog Alert Threshold (75%)")
+                    ax.set_ylabel("Fog Probability (%)", weight="bold")
+                    ax.set_ylim(0, 105)
+                    ax.legend(loc="upper right", framealpha=0.1, labelcolor="white")
+                    plt.tight_layout()
+                    st.pyplot(fig, clear_figure=True)
 
                 st.markdown("#### Mean Sea Level Pressure (MSLP)")
                 fig, ax = plt.subplots(figsize=(12, 4))
@@ -743,7 +881,7 @@ with tab_ecmwf:
                 style_ax(ax)
                 ax.fill_between(df["time"], p_p10, p_p90, color="#ec4899", alpha=0.18, label="MSLP P10–P90")
                 ax.plot(df["time"], p_mean, color="#ec4899", linewidth=2, label="Mean Pressure (hPa)")
-                ax.axhline(1018.1, color="#10b981", linestyle="--", label="Amritsar Fog Ridge Threshold (1018.1 hPa)")
+                ax.axhline(1018.1, color="#10b981", linestyle="--", label="Fog Subsidence Ridge (1018.1 hPa)")
                 ax.set_ylabel("Pressure (hPa)", weight="bold")
                 ax.legend(loc="upper right", framealpha=0.1, labelcolor="white")
                 plt.tight_layout()
