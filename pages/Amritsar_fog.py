@@ -677,8 +677,8 @@ def render_amritsar_ml_warning(df, prob_df, v_mean, p_mean, t_mean, td_mean, rh_
     pre_prob_max = float(prob_mean[pre_mask].max()) if pre_mask.any() else 0.0
 
     st.markdown(
-        f"### 🎯 Amritsar Calibrated ML Fog Warning "
-        f"(10-Yr ERA5 Logistic Regression | AUC `{AMRITSAR_MODEL['overall_roc_auc']}`, BSS `+{AMRITSAR_MODEL['brier_skill_score_pct']}%`)"
+        f"### 🎯 AmritsarFog Warning "
+        f"AUC `{AMRITSAR_MODEL['overall_roc_auc']}`, BSS `+{AMRITSAR_MODEL['brier_skill_score_pct']}%`)"
     )
 
     if severe_risk_hrs >= 2 or peak_prob >= 75.0:
