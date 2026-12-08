@@ -55,71 +55,75 @@ FOG_SEVERITY_RANK = {
     "Very Dense Fog": 4,
 }
 
-# Embedded True-Forecast model (no observation lag) from amritsar_forecast_logreg_weights.json
+# Embedded Observed-Only True-Forecast model (16 features, no observation lag)
 AMRITSAR_EMBEDDED_MODEL = {
     "station": "Amritsar (42071)",
     "lat": 31.634,
     "lon": 74.872,
+    "training_source": "observed_station_actuals_only",
     "mode": "true_forecast_no_obs_lag",
-    "utc_slots": [3, 6, 9, 12, 15, 18, 21],
+    "utc_slots": [0, 3, 6, 9, 12, 15, 18, 21],
     "seasons_trained": [
-        "2016-2017", "2017-2018", "2018-2019", "2019-2020", "2020-2021",
-        "2021-2022", "2022-2023", "2023-2024", "2024-2025", "2025-2026",
+        "2013-2014", "2014-2015", "2015-2016", "2016-2017", "2017-2018",
+        "2018-2019", "2019-2020", "2020-2021", "2021-2022", "2022-2023",
+        "2023-2024", "2024-2025", "2025-2026",
     ],
-    "tuned_C": 0.2,
-    "optimal_threshold": 0.375,
-    "oof_roc_auc": 0.8652,
-    "oof_brier_skill_score_pct": 25.76,
+    "tuned_C": 0.05,
+    "optimal_threshold": 0.32,
+    "oof_roc_auc": 0.814,
+    "oof_brier_skill_score_pct": 14.34,
     "features": [
-        "dew_point_2m",
-        "era5_ttd",
-        "era5_wind_u",
-        "era5_wind_v",
-        "pressure_msl",
-        "era5_p_tend_3h",
-        "era5_rain_3h",
-        "era5_cool_6h",
-        "cloud_cover",
-        "era5_near_sat_exp",
-        "era5_calm_exp",
-        "era5_sat_x_calm",
+        "Td",
+        "obs_ttd",
+        "Hr",
+        "obs_wind_u",
+        "obs_wind_v",
+        "obs_wnw_align",
+        "P",
+        "obs_p_tend_3h",
+        "obs_cool_3h",
+        "obs_rain_flag",
+        "obs_near_sat_exp",
+        "obs_calm_exp",
+        "obs_sat_x_calm",
         "hour_sin",
         "hour_cos",
         "climo_logodds",
     ],
     "raw_weights": [
-        -0.052261,
-        -0.485367,
-        0.071426,
-        0.231512,
-        -0.028515,
-        -0.145672,
-        -0.35387,
-        -0.136915,
-        -0.001225,
-        2.089903,
-        2.518688,
-        -1.863177,
-        0.187272,
-        -0.609082,
-        0.534347,
+        -0.067447,
+        -0.167532,
+        0.049605,
+        -0.306081,
+        0.21001,
+        0.600425,
+        -0.004241,
+        0.023541,
+        -0.103044,
+        -1.262831,
+        0.084129,
+        0.133188,
+        0.176055,
+        0.541223,
+        -0.684237,
+        0.557885,
     ],
-    "raw_intercept": 30.535068,
+    "raw_intercept": 1.006788,
     "climo_month_hour_rates": {
-        "01_03": 0.8202, "01_06": 0.5926, "01_09": 0.3932, "01_12": 0.3970,
-        "01_15": 0.4514, "01_18": 0.5327, "01_21": 0.6670,
-        "02_03": 0.5857, "02_06": 0.2429, "02_09": 0.1026, "02_12": 0.0981,
-        "02_15": 0.1300, "02_18": 0.2180, "02_21": 0.3557,
-        "11_03": 0.8133, "11_06": 0.3399, "11_09": 0.1172, "11_12": 0.1336,
-        "11_15": 0.2110, "11_18": 0.3399, "11_21": 0.5488,
-        "12_03": 0.8812, "12_06": 0.6090, "12_09": 0.3475, "12_12": 0.3453,
-        "12_15": 0.4571, "12_18": 0.5919, "12_21": 0.7337,
+        "01_00": 0.7303, "01_03": 0.8006, "01_06": 0.5478, "01_09": 0.3304,
+        "01_12": 0.3272, "01_15": 0.3744, "01_18": 0.4819, "01_21": 0.6411,
+        "02_00": 0.4530, "02_03": 0.6292, "02_06": 0.2663, "02_09": 0.1133,
+        "02_12": 0.0896, "02_15": 0.1204, "02_18": 0.2223, "02_21": 0.3804,
+        "11_00": 0.5510, "11_03": 0.7884, "11_06": 0.3023, "11_09": 0.1960,
+        "11_12": 0.0965, "11_15": 0.1525, "11_18": 0.3158, "11_21": 0.4625,
+        "12_00": 0.7271, "12_03": 0.8401, "12_06": 0.5920, "12_09": 0.4547,
+        "12_12": 0.3703, "12_15": 0.4202, "12_18": 0.5731, "12_21": 0.6704,
     },
 }
 
 
 @st.cache_data
-def load_amritsar_model(json_path: str = "amritsar_forecast_logreg_weights.json") -> dict:
+def load_amritsar_model(json_path: str = "amritsar_observed_only_logreg_weights.json") -> dict:
     candidate_paths = [
         json_path,
         os.path.join(os.path.dirname(__file__), json_path) if "__file__" in globals() else json_path,
@@ -128,7 +132,7 @@ def load_amritsar_model(json_path: str = "amritsar_forecast_logreg_weights.json"
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if data.get("mode") == "true_forecast_no_obs_lag":
+            if data.get("training_source") == "observed_station_actuals_only" and data.get("mode") == "true_forecast_no_obs_lag":
                 return data
     return AMRITSAR_EMBEDDED_MODEL
 
@@ -357,18 +361,17 @@ def compute_ensemble_visibility(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(vis_m, columns=vis_cols, index=df.index)
 
 
-def _lookup_climo_logodds(time_utc: pd.Series, rates_map: dict) -> np.ndarray:
+def _lookup_climo_logodds(time_utc: pd.Series, rates_map: dict, utc_slots: list[int]) -> np.ndarray:
     """
-    Looks up (Month, Hour_UTC) climatological log-odds from the trained JSON table,
-    linearly interpolating intermediate UTC hours between 3-hourly synoptic slots.
+    Looks up (Month, Hour_UTC) climatological log-odds from the trained 8-slot JSON table
+    (00, 03, 06, 09, 12, 15, 18, 21 UTC), linearly interpolating intermediate hours.
     """
-    utc_slots = [3, 6, 9, 12, 15, 18, 21]
+    sorted_slots = sorted(utc_slots)
     rates = np.empty(len(time_utc), dtype=float)
 
     for i, ts in enumerate(time_utc):
         month = int(ts.month)
         hr = int(ts.hour)
-        # Outside Nov–Feb winter season, fall back to low baseline rate
         if month not in (11, 12, 1, 2):
             rates[i] = 0.08
             continue
@@ -377,14 +380,13 @@ def _lookup_climo_logodds(time_utc: pd.Series, rates_map: dict) -> np.ndarray:
         if key in rates_map:
             rates[i] = float(rates_map[key])
         else:
-            # Interpolate between neighboring 3-hourly synoptic slots (wrapping across 21 -> 03 UTC)
-            lower_slots = [s for s in utc_slots if s < hr]
-            upper_slots = [s for s in utc_slots if s > hr]
-            s_lo = lower_slots[-1] if lower_slots else 21
-            s_hi = upper_slots[0] if upper_slots else 3
+            lower_slots = [s for s in sorted_slots if s < hr]
+            upper_slots = [s for s in sorted_slots if s > hr]
+            s_lo = lower_slots[-1] if lower_slots else sorted_slots[-1]
+            s_hi = upper_slots[0] if upper_slots else sorted_slots[0]
             r_lo = float(rates_map.get(f"{month:02d}_{s_lo:02d}", 0.35))
             r_hi = float(rates_map.get(f"{month:02d}_{s_hi:02d}", 0.35))
-            span = (s_hi - s_lo) % 24 or 6
+            span = (s_hi - s_lo) % 24 or 3
             dist = (hr - s_lo) % 24
             rates[i] = r_lo + (r_hi - r_lo) * (dist / span)
 
@@ -395,14 +397,14 @@ def _lookup_climo_logodds(time_utc: pd.Series, rates_map: dict) -> np.ndarray:
 def compute_amritsar_ml_probabilities(df: pd.DataFrame, model_cfg: dict) -> pd.DataFrame:
     """
     Vectorized true-forecast inference across all 51 ECMWF ensemble members using the
-    15-feature lag-free Amritsar Logistic Regression model (OOF AUC 0.8652, BSS +25.76%).
+    16-feature observed-only Amritsar Logistic Regression model (OOF AUC 0.814, BSS +14.34%).
     """
     t_cols = get_member_cols(df, "temperature_2m")
     td_cols = get_member_cols(df, "dew_point_2m")
+    rh_cols = get_member_cols(df, "relative_humidity_2m")
     ws_cols = get_member_cols(df, "wind_speed_10m")
     wd_cols = get_member_cols(df, "wind_direction_10m")
     pr_cols = get_member_cols(df, "precipitation")
-    cc_cols = get_member_cols(df, "cloud_cover")
     p_cols = get_member_cols(df, "pressure_msl")
 
     n_hours = len(df)
@@ -410,9 +412,9 @@ def compute_amritsar_ml_probabilities(df: pd.DataFrame, model_cfg: dict) -> pd.D
 
     t_arr = df[t_cols].to_numpy(dtype=float)
     td_arr = df[td_cols].to_numpy(dtype=float)
+    rh_arr = df[rh_cols].to_numpy(dtype=float)
     ws_ms = df[ws_cols].to_numpy(dtype=float) / 3.6
     pr_arr = df[pr_cols].to_numpy(dtype=float)
-    cc_arr = df[cc_cols].to_numpy(dtype=float)
     p_arr = df[p_cols].to_numpy(dtype=float)
 
     if wd_cols and len(wd_cols) == n_members:
@@ -420,43 +422,50 @@ def compute_amritsar_ml_probabilities(df: pd.DataFrame, model_cfg: dict) -> pd.D
     else:
         wd_deg = np.full((n_hours, n_members), 280.0, dtype=float)
 
-    # 1. Core meteorological predictors & non-linear threshold terms
+    # 1. Core meteorological predictors matching observed-only training definitions
     ttd_arr = t_arr - td_arr
     wd_rad = np.deg2rad(wd_deg)
     wind_u = -ws_ms * np.sin(wd_rad)
     wind_v = -ws_ms * np.cos(wd_rad)
+    wnw_align = np.where(ws_ms > 0.1, np.cos(np.deg2rad(wd_deg - 280.0)), 0.0)
 
+    # 3-hour synoptic pressure & cooling tendencies (diff(3) on hourly ECMWF timeline)
     p_tend_3h = pd.DataFrame(p_arr).diff(3).fillna(0.0).to_numpy(dtype=float)
-    rain_3h = pd.DataFrame(pr_arr).rolling(3, min_periods=1).sum().to_numpy(dtype=float)
-    cool_6h = (pd.DataFrame(t_arr).shift(6) - pd.DataFrame(t_arr)).fillna(0.0).to_numpy(dtype=float)
+    cool_3h = (-pd.DataFrame(t_arr).diff(3)).fillna(0.0).to_numpy(dtype=float)
+    rain_flag = (pr_arr > 0.1).astype(float)
 
     near_sat_exp = np.exp(-np.maximum(ttd_arr, 0.0) / 1.2)
     calm_exp = np.exp(-ws_ms / 1.5)
     sat_x_calm = near_sat_exp * calm_exp
 
-    # 2. Diurnal UTC cycle & empirical (Month, Hour_UTC) climatological log-odds
+    # 2. Diurnal UTC cycle & empirical 8-slot (Month, Hour_UTC) climatological log-odds
     hour_utc = df["time_utc"].dt.hour.to_numpy(dtype=float)
     hour_rad = 2.0 * np.pi * hour_utc / 24.0
     hour_sin = np.repeat(np.sin(hour_rad)[:, None], n_members, axis=1)
     hour_cos = np.repeat(np.cos(hour_rad)[:, None], n_members, axis=1)
 
-    climo_vec = _lookup_climo_logodds(df["time_utc"], model_cfg["climo_month_hour_rates"])
+    climo_vec = _lookup_climo_logodds(
+        df["time_utc"],
+        model_cfg["climo_month_hour_rates"],
+        model_cfg.get("utc_slots", [0, 3, 6, 9, 12, 15, 18, 21]),
+    )
     climo_logodds = np.repeat(climo_vec[:, None], n_members, axis=1)
 
-    # 3. Feature stack aligned strictly to model_cfg["features"] (15 features)
+    # 3. Feature stack aligned strictly to model_cfg["features"] (16 features)
     feature_stack = np.stack([
-        td_arr,          # dew_point_2m
-        ttd_arr,         # era5_ttd
-        wind_u,          # era5_wind_u
-        wind_v,          # era5_wind_v
-        p_arr,           # pressure_msl
-        p_tend_3h,       # era5_p_tend_3h
-        rain_3h,         # era5_rain_3h
-        cool_6h,         # era5_cool_6h
-        cc_arr,          # cloud_cover
-        near_sat_exp,    # era5_near_sat_exp
-        calm_exp,        # era5_calm_exp
-        sat_x_calm,      # era5_sat_x_calm
+        td_arr,          # Td
+        ttd_arr,         # obs_ttd
+        rh_arr,          # Hr
+        wind_u,          # obs_wind_u
+        wind_v,          # obs_wind_v
+        wnw_align,       # obs_wnw_align
+        p_arr,           # P
+        p_tend_3h,       # obs_p_tend_3h
+        cool_3h,         # obs_cool_3h
+        rain_flag,       # obs_rain_flag
+        near_sat_exp,    # obs_near_sat_exp
+        calm_exp,        # obs_calm_exp
+        sat_x_calm,      # obs_sat_x_calm
         hour_sin,        # hour_sin
         hour_cos,        # hour_cos
         climo_logodds,   # climo_logodds
@@ -672,7 +681,7 @@ if "fog_report_xlsx" in st.session_state:
 
 # ================= MAIN DASHBOARD =================
 def render_amritsar_ml_warning(df, prob_df, v_mean, p_mean, opt_threshold_pct: float):
-    """Render Amritsar Fog Warning using the validated lag-free Logistic Regression model."""
+    """Render Amritsar Fog Warning using the 13-winter Observed-Only Logistic Regression model."""
     prob_mean = prob_df.mean(axis=1)
     prob_p90 = prob_df.quantile(0.90, axis=1)
     member_agree_pct = (prob_df >= opt_threshold_pct).mean(axis=1) * 100.0
@@ -692,8 +701,8 @@ def render_amritsar_ml_warning(df, prob_df, v_mean, p_mean, opt_threshold_pct: f
 
     st.markdown(
         f"### 🎯 Amritsar Fog Warning "
-        f"(OOF AUC `{AMRITSAR_MODEL['oof_roc_auc']}`, BSS `+{AMRITSAR_MODEL['oof_brier_skill_score_pct']}%`, "
-        f"Decision Cutoff `{opt_threshold_pct:.1f}%`)"
+        f"(Observed-Only 13-Winter Model | OOF AUC `{AMRITSAR_MODEL['oof_roc_auc']}`, "
+        f"BSS `+{AMRITSAR_MODEL['oof_brier_skill_score_pct']}%`, Cutoff `{opt_threshold_pct:.1f}%`)"
     )
 
     if dense_risk_hrs >= 2 or peak_prob >= 70.0:
@@ -860,7 +869,7 @@ with tab_ecmwf:
                 v_p90 = vis_df.quantile(0.90, axis=1)
 
                 is_amritsar = is_amritsar_node(st.session_state.lat, st.session_state.lon, selected_city)
-                opt_threshold_pct = float(AMRITSAR_MODEL.get("optimal_threshold", 0.375)) * 100.0
+                opt_threshold_pct = float(AMRITSAR_MODEL.get("optimal_threshold", 0.32)) * 100.0
                 prob_df = None
                 if is_amritsar:
                     prob_df = compute_amritsar_ml_probabilities(df, AMRITSAR_MODEL)
@@ -877,7 +886,7 @@ with tab_ecmwf:
                     prob_p10 = prob_df.quantile(0.10, axis=1)
                     prob_p90 = prob_df.quantile(0.90, axis=1)
 
-                    st.markdown("#### Amritsar True-Forecast ML Fog Probability (10-Yr ERA5 Logistic Regression)")
+                    st.markdown("#### Amritsar Observed-Trained ML Fog Probability (13-Winter Logistic Regression)")
                     fig, ax = plt.subplots(figsize=(12, 4))
                     fig.patch.set_alpha(0)
                     style_ax(ax)
