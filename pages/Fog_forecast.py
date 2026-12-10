@@ -21,9 +21,8 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-MODEL_JSON_PATH = Path(
-    "amritsar_fog_forecast_results.json"
-)
+APP_DIR = Path(__file__).resolve().parent
+MODEL_JSON_PATH = APP_DIR / "amritsar_fog_forecast_results.json"
 AMRITSAR_COORDS = (31.6340, 74.8723)
 
 DEFAULT_CITIES = {
@@ -63,14 +62,9 @@ FOG_SEVERITY_RANK = {
 
 
 @st.cache_resource
-def load_ml_fog_artifact(json_path: Path = MODEL_JSON_PATH):
-    """Loads the trained 30-feature Logistic Regression JSON artifact."""
-    fallback_local = Path("amritsar_fog_forecast_results.json")
-    target = json_path if json_path.exists() else fallback_local
-    if not target.exists():
-        return None, 0.40
-    with open(target, "r", encoding="utf-8") as f:
-        payload = json.load(f)
+def load_ml_fog_artifact_from_bytes(raw_bytes: bytes):
+    """Parses the trained 30-feature Logistic Regression JSON artifact."""
+    payload = json.loads(raw_bytes.decode("utf-8"))
     artifact = payload.get("artifact", payload)
     threshold = float(
         payload.get("evaluation", {}).get(
@@ -81,7 +75,27 @@ def load_ml_fog_artifact(json_path: Path = MODEL_JSON_PATH):
     return artifact, threshold
 
 
-ML_ARTIFACT, ML_THRESHOLD = load_ml_fog_artifact()
+def get_ml_fog_artifact(uploaded_file=None):
+    """Loads the JSON model from sidebar upload or repo-relative paths."""
+    if uploaded_file is not None:
+        return (
+            load_ml_fog_artifact_from_bytes(uploaded_file.getvalue()),
+            uploaded_file.name,
+        )
+
+    candidate_paths = [
+        MODEL_JSON_PATH,
+        APP_DIR / "amritsar_fog_forecast_results_2.json",
+        APP_DIR / "models" / "amritsar_fog_forecast_results.json",
+        APP_DIR / "models" / "amritsar_fog_forecast_results_2.json",
+        Path("amritsar_fog_forecast_results.json"),
+        Path("amritsar_fog_forecast_results_2.json"),
+    ]
+    for path in candidate_paths:
+        if path.exists():
+            return load_ml_fog_artifact_from_bytes(path.read_bytes()), path.name
+
+    return (None, 0.40), None
 
 
 def is_amritsar_station(lat: float, lon: float, tol: float = 0.15) -> bool:
@@ -92,9 +106,9 @@ def is_amritsar_station(lat: float, lon: float, tol: float = 0.15) -> bool:
 
 
 @st.cache_data
-def load_config(config_path: str = "config.yaml") -> dict:
-    if os.path.exists(config_path):
-        with open(config_path, "r") as file:
+def load_config(config_path: Path = APP_DIR / "config.yaml") -> dict:
+    if config_path.exists():
+        with open(config_path, "r", encoding="utf-8") as file:
             data = yaml.safe_load(file) or {}
         if "major_cities" in data and isinstance(data["major_cities"], dict):
             data["major_cities"].setdefault("Custom Location", None)
@@ -106,8 +120,10 @@ CONFIG = load_config()
 MAJOR_CITIES = CONFIG["major_cities"]
 
 valid_initial_cities = [city for city, coords in MAJOR_CITIES.items() if coords]
-first_city = "Amritsar" if "Amritsar" in valid_initial_cities else (
-    valid_initial_cities[0] if valid_initial_cities else "Mumbai"
+first_city = (
+    "Amritsar"
+    if "Amritsar" in valid_initial_cities
+    else (valid_initial_cities[0] if valid_initial_cities else "Mumbai")
 )
 default_lat, default_lon = MAJOR_CITIES.get(first_city, [31.634, 74.872])
 
@@ -344,11 +360,9 @@ def compute_ensemble_ml_fog_probs(
 
     n_members = len(t_cols)
 
-    # Filter onto the exact 3-hourly grid (00, 03, ..., 21) used during model training
     mask_3h = (df_full["time"].dt.hour % 3 == 0).to_numpy()
     times_3h = df_full.loc[mask_3h, "time"].reset_index(drop=True)
 
-    # Convert local timestamps to UTC for exact Hour_sin / Hour_cos alignment with training
     if getattr(times_3h.dt, "tz", None) is not None:
         times_utc = times_3h.dt.tz_convert("UTC").dt.tz_localize(None)
     else:
@@ -392,7 +406,6 @@ def compute_ensemble_ml_fog_probs(
         else:
             P = np.full_like(T, 1017.0)
 
-        # Interpolate any missing points along the 3-hourly trajectory
         base_df = pd.DataFrame(
             {
                 "T": T,
@@ -413,7 +426,7 @@ def compute_ensemble_ml_fog_probs(
         Vis = base_df["Vis"].to_numpy()
         Wind_Deg = base_df["Wind_Deg"].to_numpy()
 
-        # Apparent temperature proxy (steadman / Australian BoM approximation)
+        # Apparent temperature proxy (Steadman / Australian BoM formula)
         e_hpa = (Hr / 100.0) * 6.105 * np.exp((17.27 * T) / (237.7 + T))
         Ta = T + 0.33 * e_hpa - 0.70 * ff - 4.00
 
@@ -489,12 +502,10 @@ def compute_ensemble_ml_fog_probs(
         logits = X_scaled @ coefs + intercept
         probs_6h = 1.0 / (1.0 + np.exp(-logits))
 
-        # Target at feature time t represents fog probability at valid time t + 6h
         valid_times = times_3h + pd.Timedelta(hours=6)
         s_valid = pd.Series(probs_6h, index=valid_times)
         s_valid = s_valid[~s_valid.index.duplicated(keep="last")]
 
-        # Align smoothly onto the full hourly forecast timeline
         aligned = (
             s_valid.reindex(df_full["time"])
             .interpolate(method="linear", limit_direction="both")
@@ -508,7 +519,11 @@ def compute_ensemble_ml_fog_probs(
 
 def filter_future_horizon(df: pd.DataFrame, days: int) -> pd.DataFrame:
     """Trims the past_days=1 spin-up buffer after 24h lags & +6h shifts are computed."""
-    now_local = pd.Timestamp.now(tz=df["time"].dt.tz) if getattr(df["time"].dt, "tz", None) else pd.Timestamp.now()
+    now_local = (
+        pd.Timestamp.now(tz=df["time"].dt.tz)
+        if getattr(df["time"].dt, "tz", None)
+        else pd.Timestamp.now()
+    )
     start_ts = now_local.floor("h")
     end_ts = start_ts + pd.Timedelta(days=days)
     future = df[(df["time"] >= start_ts) & (df["time"] <= end_ts)].copy()
@@ -538,7 +553,7 @@ def classify_hourly_fog(
     return "Shallow Fog"
 
 
-def classify_ml_hourly_fog(prob: float, vis_m: float, threshold: float = ML_THRESHOLD) -> str:
+def classify_ml_hourly_fog(prob: float, vis_m: float, threshold: float) -> str:
     if prob < threshold:
         return "No FOG"
     if prob >= 0.80 or vis_m < 200.0:
@@ -549,22 +564,29 @@ def classify_ml_hourly_fog(prob: float, vis_m: float, threshold: float = ML_THRE
 
 
 def compute_daily_region_fog(
-    region_name: str, lat: float, lon: float, days: int
+    region_name: str,
+    lat: float,
+    lon: float,
+    days: int,
+    ml_artifact=None,
+    ml_threshold: float = 0.40,
 ) -> dict:
     df_full, err = fetch_ecmwf_ensemble_51(lat, lon, days, "ecmwf_ifs025")
     if df_full is None or df_full.empty:
         return {"Region": region_name, "_error": err or "Unavailable"}
 
     vis_full = compute_ensemble_visibility(df_full)
-    use_ml = ML_ARTIFACT is not None and is_amritsar_station(lat, lon)
+    use_ml = ml_artifact is not None and is_amritsar_station(lat, lon)
 
     if use_ml:
-        ml_probs_full = compute_ensemble_ml_fog_probs(df_full, vis_full, ML_ARTIFACT)
+        ml_probs_full = compute_ensemble_ml_fog_probs(
+            df_full, vis_full, ml_artifact
+        )
         df = filter_future_horizon(df_full, days)
         v_mean = vis_full.loc[df.index].mean(axis=1)
         p_mean = ml_probs_full.loc[df.index].mean(axis=1)
         hourly_labels = [
-            classify_ml_hourly_fog(p, v, ML_THRESHOLD)
+            classify_ml_hourly_fog(p, v, ml_threshold)
             for p, v in zip(p_mean, v_mean)
         ]
     else:
@@ -593,13 +615,20 @@ def compute_daily_region_fog(
     return {"Region": region_name, "daily": daily_status}
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
-def generate_fog_pattern_excel(days: int = 7) -> bytes:
+def generate_fog_pattern_excel(
+    days: int = 7, ml_artifact=None, ml_threshold: float = 0.40
+) -> bytes:
     """Build the multi-city Fog Pattern Excel sheet matching the requested template."""
     with ThreadPoolExecutor(max_workers=6) as executor:
         futures = [
             executor.submit(
-                compute_daily_region_fog, region, coords[0], coords[1], days
+                compute_daily_region_fog,
+                region,
+                coords[0],
+                coords[1],
+                days,
+                ml_artifact,
+                ml_threshold,
             )
             for region, coords in REPORT_REGIONS.items()
         ]
@@ -758,20 +787,31 @@ if lat_input != st.session_state.lat or lon_input != st.session_state.lon:
 st.sidebar.markdown("---")
 DAYS = st.sidebar.slider("Forecast Lookahead Horizon (Days)", 1, 10, 7)
 
+st.sidebar.markdown("---")
+st.sidebar.subheader("🧠 ML Fog Model Artifact")
+uploaded_model_json = st.sidebar.file_uploader(
+    "Upload Trained ML JSON (optional)", type=["json"]
+)
+(ML_ARTIFACT, ML_THRESHOLD), loaded_json_src = get_ml_fog_artifact(
+    uploaded_model_json
+)
+
 if ML_ARTIFACT is not None:
     st.sidebar.success(
-        f"✅ Trained ML Fog JSON Loaded (30 features, cutoff ≥ {ML_THRESHOLD:.2f})"
+        f"✅ Loaded `{loaded_json_src}` (30 features, cutoff ≥ {ML_THRESHOLD:.2f})"
     )
 else:
     st.sidebar.warning(
-        "⚠️ Trained ML JSON not found at MODEL_JSON_PATH; running physical rules only."
+        "⚠️ Commit `amritsar_fog_forecast_results.json` next to `app.py` in your GitHub repo or upload it above."
     )
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("📥 Multi-City Fog Report")
 if st.sidebar.button("Prepare All-Cities Fog Report", use_container_width=True):
     with st.sidebar.spinner("Compiling fog forecast for all 13 regions..."):
-        st.session_state["fog_report_xlsx"] = generate_fog_pattern_excel(DAYS)
+        st.session_state["fog_report_xlsx"] = generate_fog_pattern_excel(
+            DAYS, ML_ARTIFACT, ML_THRESHOLD
+        )
         st.session_state["fog_report_days"] = DAYS
 
 if "fog_report_xlsx" in st.session_state:
@@ -887,7 +927,9 @@ def render_fog_summary(
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Dominant Fog Regime", regime)
     m2.metric(
-        f"ML Fog Alert Hours (≥{ML_THRESHOLD:.2f})" if use_ml else "Total Fog Hours (<1000 m)",
+        f"ML Fog Alert Hours (≥{ML_THRESHOLD:.2f})"
+        if use_ml
+        else "Total Fog Hours (<1000 m)",
         f"{fog_hours} hrs",
         f"Max spell: {longest_spell} hrs",
     )
@@ -970,7 +1012,6 @@ with tab_ecmwf:
                         df_full, vis_full, ML_ARTIFACT
                     )
 
-                # Trim past_days=1 spin-up buffer after lags/shifts are computed
                 df = filter_future_horizon(df_full, DAYS)
                 vis_df = vis_full.loc[df.index]
 
@@ -1001,7 +1042,7 @@ with tab_ecmwf:
 
                 pr_mean = df[pr_cols].mean(axis=1)
 
-                ws_df = df[ws_cols]  # Already fetched in m/s via wind_speed_unit="ms"
+                ws_df = df[ws_cols]
                 ws_mean = ws_df.mean(axis=1)
                 ws_p10 = ws_df.quantile(0.10, axis=1)
                 ws_p90 = ws_df.quantile(0.90, axis=1)
@@ -1028,7 +1069,6 @@ with tab_ecmwf:
                     use_ml=use_ml_active,
                 )
 
-                # NEW CHART: 51-Member ML Fog Probability & Ensemble Agreement
                 if ml_prob_mean is not None and ml_probs_df is not None:
                     st.markdown(
                         "#### Trained ML Fog Probability (51 ECMWF Ensemble Members)"
@@ -1297,6 +1337,75 @@ with tab_ecmwf:
                 else:
                     st.info(
                         "PBL height data was not returned by ECMWF IFS for this location/horizon."
+                    )
+
+                # ================= 3-HOURLY 51-MEMBER ML FOG CSV EXPORT =================
+                if ml_prob_mean is not None and ml_probs_df is not None:
+                    st.markdown("---")
+                    st.markdown(
+                        "#### 📋 3-Hourly 51-Member ML Fog Probabilities & Ensemble Percentiles"
+                    )
+
+                    mask_3h_out = df["time"].dt.hour % 3 == 0
+                    df_3h_out = df.loc[mask_3h_out].copy()
+                    ml_3h_out = ml_probs_df.loc[mask_3h_out].copy()
+                    vis_3h_out = vis_df.loc[mask_3h_out].copy()
+
+                    summary_3h = pd.DataFrame(
+                        {
+                            "Valid_Time": df_3h_out["time"].dt.strftime(
+                                "%Y-%m-%d %H:%M"
+                            ),
+                            "ML_Prob_Mean": ml_3h_out.mean(axis=1).round(4),
+                            "ML_Prob_P10": ml_3h_out.quantile(0.10, axis=1).round(
+                                4
+                            ),
+                            "ML_Prob_Median": ml_3h_out.quantile(
+                                0.50, axis=1
+                            ).round(4),
+                            "ML_Prob_P90": ml_3h_out.quantile(0.90, axis=1).round(
+                                4
+                            ),
+                            "Members_Alert_Pct": (
+                                (ml_3h_out >= ML_THRESHOLD).mean(axis=1) * 100.0
+                            ).round(1),
+                            "ML_Fog_Alert": (
+                                ml_3h_out.mean(axis=1) >= ML_THRESHOLD
+                            ).astype(int),
+                            "Temp_Mean_C": df_3h_out[t_cols].mean(axis=1).round(2),
+                            "DewPoint_Mean_C": df_3h_out[td_cols]
+                            .mean(axis=1)
+                            .round(2),
+                            "Spread_Mean_C": (
+                                df_3h_out[t_cols].mean(axis=1)
+                                - df_3h_out[td_cols].mean(axis=1)
+                            ).round(2),
+                            "RH_Mean_Pct": df_3h_out[rh_cols].mean(axis=1).round(1),
+                            "Wind_Mean_ms": df_3h_out[ws_cols].mean(axis=1).round(2),
+                            "Vis_Mean_m": vis_3h_out.mean(axis=1).round(0),
+                        }
+                    )
+
+                    member_export_df = ml_3h_out.round(4).reset_index(drop=True)
+                    full_csv_df = pd.concat(
+                        [summary_3h.reset_index(drop=True), member_export_df],
+                        axis=1,
+                    )
+
+                    st.dataframe(
+                        summary_3h, use_container_width=True, hide_index=True
+                    )
+
+                    csv_bytes = full_csv_df.to_csv(index=False).encode("utf-8")
+                    st.download_button(
+                        label="⬇️ Download 3-Hourly 51-Member ML Fog Forecast (.csv)",
+                        data=csv_bytes,
+                        file_name=(
+                            f"ecmwf_51ens_ml_fog_{location_name.lower().replace(' ', '_')}_"
+                            f"{pd.Timestamp.now().strftime('%Y%m%d_%H%M')}.csv"
+                        ),
+                        mime="text/csv",
+                        use_container_width=True,
                     )
 
             except Exception as plot_error:
