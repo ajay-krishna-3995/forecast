@@ -19,7 +19,7 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-FIELDS = ["T", "Td", "Hr", "Ta", "Tmax", "Tmin", "ddd", "ff", "P", "Prec", "Vis", "WW", "W1", "W2"]
+FIELDS = ["T", "Td", "Hr", "Ta", "Tmax", "Tmin", "ddd", "ff", "P", "Prec", "Vis", 'Nt', 'Nh']
 DEFAULT_COLS = [
     "T", "Td", "Hr", "Ta", "Tmax", "Tmin", "ddd", "ff", "P",
     "Prec", "Nt", "Nh", "Vis", "WW", "W1", "W2"
