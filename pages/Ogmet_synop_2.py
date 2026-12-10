@@ -24,7 +24,7 @@ HEADERS = {
 
 SHEET_HOURS = [0, 3, 6, 9, 12, 15, 18, 21]
 TMIN_HOUR = 3
-FIELDS = ["T", "Td", "Hr", "Ta", "Tmax", "Tmin", "ddd", "ff", "P", "Prec", "Vis"]
+FIELDS = ["T", "Td", "Hr", "Ta", "Tmax", "Tmin", "ddd", "ff", "P", "Prec", "Vis","Nt", "Nh"]
 DEFAULT_COLS = [
     "T", "Td", "Hr", "Ta", "Tmax", "Tmin", "ddd", "ff", "P",
     "Prec", "Nt", "Nh", "Vis", "WW", "W1", "W2"
