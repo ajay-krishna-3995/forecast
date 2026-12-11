@@ -104,7 +104,7 @@ def fetch_ecmwf_seasonal(lat: float, lon: float, forecast_days: int = 92):
             "longitude": lon,
             "daily": ["temperature_2m_max", "temperature_2m_min"],
             "hourly": ["temperature_2m", "precipitation", "wind_speed_10m", "cloud_cover"],
-            "models": "ecmwf_seasonal_seamless",
+            "models": "ecmwf_seas5",
             "forecast_days": forecast_days,
             "timezone": "auto",
         }
