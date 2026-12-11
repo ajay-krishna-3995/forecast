@@ -23,5 +23,6 @@ ecmwf-opendata
 openpyxl
 lxml
 plotly
+retry_requests
 openmeteo_requests
 requests_cache
