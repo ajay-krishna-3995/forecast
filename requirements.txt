@@ -24,3 +24,4 @@ openpyxl
 lxml
 plotly
 openmeteo_requests
+requests_cache
