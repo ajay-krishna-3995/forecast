@@ -181,10 +181,19 @@ def fetch_ecmwf_seasonal(lat: float, lon: float, forecast_days: int = 92):
         ):
             daily_data[f"temperature_2m_min_member{var.EnsembleMember()}"] = var.ValuesAsNumpy()
 
-        for var in filter(lambda x: x.Variable() == Variable.precipitation_sum, daily_variables):
-            daily_data[f"precipitation_sum_member{var.EnsembleMember()}"] = var.ValuesAsNumpy()
-
         daily_df = pd.DataFrame(data=daily_data)
+
+        # Derive daily precipitation totals per ensemble member from hourly precipitation
+        pr_cols = get_member_cols(hourly_df, "precipitation")
+        if pr_cols:
+            daily_pr = (
+                hourly_df.set_index("time")[pr_cols]
+                .resample("1D")
+                .sum()
+                .rename(columns=lambda c: c.replace("precipitation", "precipitation_sum"))
+                .reset_index()
+            )
+            daily_df = pd.merge(daily_df, daily_pr, on="time", how="left")
 
         meta = {
             "lat": response.Latitude(),
@@ -195,7 +204,6 @@ def fetch_ecmwf_seasonal(lat: float, lon: float, forecast_days: int = 92):
 
     except Exception as exc:
         return None, None, None, str(exc)
-
 
 def style_ax(ax):
     ax.patch.set_alpha(0)
