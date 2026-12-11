@@ -23,3 +23,4 @@ ecmwf-opendata
 openpyxl
 lxml
 plotly
+openmeteo_requests
