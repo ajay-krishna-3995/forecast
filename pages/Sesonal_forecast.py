@@ -1,9 +1,8 @@
 import os
 
-import matplotlib.dates as mdates
-import matplotlib.pyplot as plt
 import openmeteo_requests
 import pandas as pd
+import plotly.graph_objects as go
 import requests
 import requests_cache
 import streamlit as st
@@ -205,18 +204,113 @@ def fetch_ecmwf_seasonal(lat: float, lon: float, forecast_days: int = 92):
     except Exception as exc:
         return None, None, None, str(exc)
 
-def style_ax(ax):
-    ax.patch.set_alpha(0)
-    ax.set_facecolor("none")
-    ax.tick_params(colors="white", which="both", labelsize=10)
-    ax.xaxis.label.set_color("white")
-    ax.yaxis.label.set_color("white")
-    ax.grid(True, color="white", alpha=0.1, linestyle="--")
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
-    ax.xaxis.set_major_locator(mdates.DayLocator(interval=7))
-    for spine in ax.spines.values():
-        spine.set_edgecolor("white")
-        spine.set_alpha(0.3)
+
+# ================= INTERACTIVE PLOTLY HELPERS =================
+def hex_to_rgba(hex_color: str, alpha: float) -> str:
+    hex_color = hex_color.lstrip("#")
+    r, g, b = tuple(int(hex_color[i : i + 2], 16) for i in (0, 2, 4))
+    return f"rgba({r}, {g}, {b}, {alpha})"
+
+
+def add_ensemble_band(
+    fig: go.Figure,
+    x: pd.Series,
+    mean: pd.Series,
+    p10: pd.Series,
+    p90: pd.Series,
+    name: str,
+    unit: str,
+    color: str,
+    fill_alpha: float = 0.18,
+):
+    """Add P10-P90 shaded ensemble spread and mean line to a Plotly figure."""
+    fig.add_trace(
+        go.Scatter(
+            x=x,
+            y=p90,
+            mode="lines",
+            line=dict(width=0),
+            name=f"{name} P90",
+            hovertemplate=f"P90: %{{y:.2f}} {unit}<extra></extra>",
+            showlegend=False,
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=x,
+            y=p10,
+            mode="lines",
+            line=dict(width=0),
+            fill="tonexty",
+            fillcolor=hex_to_rgba(color, fill_alpha),
+            name=f"{name} P10–P90",
+            hovertemplate=f"P10: %{{y:.2f}} {unit}<extra></extra>",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=x,
+            y=mean,
+            mode="lines",
+            line=dict(color=color, width=2.2),
+            name=f"{name} Mean ({unit})",
+            hovertemplate=f"<b>Mean: %{{y:.2f}} {unit}</b><extra></extra>",
+        )
+    )
+
+
+def apply_meteogram_layout(
+    fig: go.Figure,
+    y_title: str,
+    y_range: list | None = None,
+    show_rangeslider: bool = True,
+    is_hourly: bool = True,
+):
+    hover_fmt = "%a, %b %d %Y • %H:%M" if is_hourly else "%a, %b %d, %Y"
+    xaxis_cfg = dict(
+        showgrid=True,
+        gridcolor="rgba(255,255,255,0.08)",
+        hoverformat=hover_fmt,
+        rangeselector=dict(
+            buttons=[
+                dict(count=7, label="7d", step="day", stepmode="backward"),
+                dict(count=14, label="14d", step="day", stepmode="backward"),
+                dict(count=30, label="30d", step="day", stepmode="backward"),
+                dict(step="all", label="All"),
+            ],
+            bgcolor="rgba(30, 41, 59, 0.8)",
+            activecolor="#2563eb",
+            font=dict(color="white", size=11),
+        ),
+    )
+    if show_rangeslider:
+        xaxis_cfg["rangeslider"] = dict(visible=True, thickness=0.06, bgcolor="rgba(255,255,255,0.03)")
+
+    fig.update_layout(
+        height=390 if show_rangeslider else 330,
+        margin=dict(l=10, r=10, t=36, b=10),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        hovermode="x unified",
+        hoverlabel=dict(bgcolor="rgba(15, 23, 42, 0.92)", font_color="white", font_size=12),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="right",
+            x=1,
+            font=dict(color="white", size=11),
+        ),
+        xaxis=xaxis_cfg,
+        yaxis=dict(
+            title=dict(text=y_title, font=dict(color="white", size=12)),
+            tickfont=dict(color="white"),
+            showgrid=True,
+            gridcolor="rgba(255,255,255,0.08)",
+            range=y_range,
+            fixedrange=False,
+        ),
+    )
 
 
 # ================= SIDEBAR =================
@@ -247,6 +341,7 @@ if lat_input != st.session_state.lat or lon_input != st.session_state.lon:
 
 st.sidebar.markdown("---")
 FORECAST_DAYS = st.sidebar.slider("Seasonal Horizon (Days)", 15, 92, 92)
+st.sidebar.caption("💡 Hover any chart for unified ensemble values, drag to zoom, or use the range slider below each plot.")
 
 
 # ================= MAIN DASHBOARD =================
@@ -279,6 +374,7 @@ else:
         t_p90 = hourly_df[t_cols].quantile(0.90, axis=1)
 
         pr_mean = hourly_df[pr_cols].mean(axis=1)
+        pr_p90 = hourly_df[pr_cols].quantile(0.90, axis=1)
 
         ws_df = hourly_df[ws_cols] / 3.6  # km/h -> m/s
         ws_mean = ws_df.mean(axis=1)
@@ -318,79 +414,161 @@ else:
 
         # 1. Daily Max & Min Temperature
         st.markdown("#### Daily Max & Min Temperature (2m)")
-        fig, ax = plt.subplots(figsize=(12, 4))
-        fig.patch.set_alpha(0)
-        style_ax(ax)
-        ax.fill_between(daily_df["time"], tmax_p10, tmax_p90, color="#f97316", alpha=0.18, label="Tmax P10–P90")
-        ax.plot(daily_df["time"], tmax_mean, color="#f97316", linewidth=2, label="Mean Daily Max (°C)")
-        ax.fill_between(daily_df["time"], tmin_p10, tmin_p90, color="#38bdf8", alpha=0.18, label="Tmin P10–P90")
-        ax.plot(daily_df["time"], tmin_mean, color="#38bdf8", linewidth=2, label="Mean Daily Min (°C)")
-        ax.set_ylabel("Temperature (°C)", weight="bold")
-        ax.legend(loc="upper right", framealpha=0.1, labelcolor="white", ncol=2)
-        plt.tight_layout()
-        st.pyplot(fig, clear_figure=True)
+        fig_daily_t = go.Figure()
+        add_ensemble_band(fig_daily_t, daily_df["time"], tmax_mean, tmax_p10, tmax_p90, "Daily Max", "°C", "#f97316")
+        add_ensemble_band(fig_daily_t, daily_df["time"], tmin_mean, tmin_p10, tmin_p90, "Daily Min", "°C", "#38bdf8")
+        apply_meteogram_layout(fig_daily_t, "Temperature (°C)", is_hourly=False)
+        st.plotly_chart(fig_daily_t, use_container_width=True)
 
         # 2. Hourly Temperature
         st.markdown("#### Hourly Temperature (2m)")
-        fig, ax = plt.subplots(figsize=(12, 4))
-        fig.patch.set_alpha(0)
-        style_ax(ax)
-        ax.fill_between(hourly_df["time"], t_p10, t_p90, color="#f97316", alpha=0.18, label="Temp P10–P90")
-        ax.plot(hourly_df["time"], t_mean, color="#f97316", linewidth=1.8, label="Mean Temperature (°C)")
-        ax.set_ylabel("Temperature (°C)", weight="bold")
-        ax.legend(loc="upper right", framealpha=0.1, labelcolor="white")
-        plt.tight_layout()
-        st.pyplot(fig, clear_figure=True)
+        fig_hr_t = go.Figure()
+        add_ensemble_band(fig_hr_t, hourly_df["time"], t_mean, t_p10, t_p90, "Temp", "°C", "#f97316")
+        apply_meteogram_layout(fig_hr_t, "Temperature (°C)", is_hourly=True)
+        st.plotly_chart(fig_hr_t, use_container_width=True)
 
         # 3. Daily Precipitation Sum
         st.markdown("#### Daily Precipitation Sum")
-        fig, ax = plt.subplots(figsize=(12, 4))
-        fig.patch.set_alpha(0)
-        style_ax(ax)
-        ax.bar(daily_df["time"], dpr_mean, color="#2563eb", width=0.65, alpha=0.85, label="Mean Daily Rain (mm)")
-        ax.plot(daily_df["time"], dpr_p90, color="#93c5fd", linewidth=1.3, linestyle="--", label="P90 Wet Scenario (mm)")
-        ax.set_ylabel("Precipitation (mm/day)", weight="bold")
-        ax.legend(loc="upper right", framealpha=0.1, labelcolor="white")
-        plt.tight_layout()
-        st.pyplot(fig, clear_figure=True)
+        fig_daily_pr = go.Figure()
+        fig_daily_pr.add_trace(
+            go.Bar(
+                x=daily_df["time"],
+                y=dpr_mean,
+                name="Mean Daily Rain (mm)",
+                marker_color="#2563eb",
+                opacity=0.88,
+                hovertemplate="<b>Mean Rain: %{y:.2f} mm</b><extra></extra>",
+            )
+        )
+        fig_daily_pr.add_trace(
+            go.Scatter(
+                x=daily_df["time"],
+                y=dpr_p90,
+                mode="lines",
+                line=dict(color="#93c5fd", width=1.6, dash="dash"),
+                name="P90 Wet Scenario (mm)",
+                hovertemplate="P90 Rain: %{y:.2f} mm<extra></extra>",
+            )
+        )
+        apply_meteogram_layout(fig_daily_pr, "Precipitation (mm/day)", is_hourly=False)
+        st.plotly_chart(fig_daily_pr, use_container_width=True)
 
         # 4. Hourly Precipitation
         st.markdown("#### Hourly Precipitation")
-        fig, ax = plt.subplots(figsize=(12, 4))
-        fig.patch.set_alpha(0)
-        style_ax(ax)
-        for col in pr_cols:
-            ax.plot(hourly_df["time"], hourly_df[col], color="#60a5fa", linewidth=0.4, alpha=0.12)
-        ax.plot(hourly_df["time"], pr_mean, color="#2563eb", linewidth=1.6, label="Ensemble Mean Rain (mm)")
-        ax.set_ylabel("Precipitation (mm)", weight="bold")
-        ax.legend(loc="upper right", framealpha=0.1, labelcolor="white")
-        plt.tight_layout()
-        st.pyplot(fig, clear_figure=True)
+        fig_hr_pr = go.Figure()
+        fig_hr_pr.add_trace(
+            go.Scatter(
+                x=hourly_df["time"],
+                y=pr_p90,
+                mode="lines",
+                line=dict(color="#93c5fd", width=1.2, dash="dot"),
+                fill="tozeroy",
+                fillcolor="rgba(96, 165, 250, 0.14)",
+                name="P90 Rain (mm/hr)",
+                hovertemplate="P90: %{y:.2f} mm<extra></extra>",
+            )
+        )
+        fig_hr_pr.add_trace(
+            go.Scatter(
+                x=hourly_df["time"],
+                y=pr_mean,
+                mode="lines",
+                line=dict(color="#2563eb", width=2),
+                name="Mean Rain (mm/hr)",
+                hovertemplate="<b>Mean: %{y:.2f} mm</b><extra></extra>",
+            )
+        )
+        apply_meteogram_layout(fig_hr_pr, "Precipitation (mm)", is_hourly=True)
+        st.plotly_chart(fig_hr_pr, use_container_width=True)
 
         # 5. Hourly Wind Speed (10m)
         st.markdown("#### Wind Speed (10m)")
-        fig, ax = plt.subplots(figsize=(12, 4))
-        fig.patch.set_alpha(0)
-        style_ax(ax)
-        ax.fill_between(hourly_df["time"], ws_p10, ws_p90, color="#eab308", alpha=0.18, label="Wind P10–P90")
-        ax.plot(hourly_df["time"], ws_mean, color="#eab308", linewidth=1.8, label="Mean Wind Speed (m/s)")
-        ax.set_ylabel("Wind Speed (m/s)", weight="bold")
-        ax.legend(loc="upper right", framealpha=0.1, labelcolor="white")
-        plt.tight_layout()
-        st.pyplot(fig, clear_figure=True)
+        fig_ws = go.Figure()
+        add_ensemble_band(fig_ws, hourly_df["time"], ws_mean, ws_p10, ws_p90, "Wind", "m/s", "#eab308")
+        apply_meteogram_layout(fig_ws, "Wind Speed (m/s)", is_hourly=True)
+        st.plotly_chart(fig_ws, use_container_width=True)
 
         # 6. Hourly Cloud Cover
         st.markdown("#### Total Cloud Cover")
-        fig, ax = plt.subplots(figsize=(12, 4))
-        fig.patch.set_alpha(0)
-        style_ax(ax)
-        ax.fill_between(hourly_df["time"], cc_p10, cc_p90, color="#94a3b8", alpha=0.22, label="Cloud Cover P10–P90")
-        ax.plot(hourly_df["time"], cc_mean, color="#e2e8f0", linewidth=1.8, label="Mean Cloud Cover (%)")
-        ax.set_ylabel("Cloud Cover (%)", weight="bold")
-        ax.set_ylim(0, 105)
-        ax.legend(loc="upper right", framealpha=0.1, labelcolor="white")
-        plt.tight_layout()
-        st.pyplot(fig, clear_figure=True)
+        fig_cc = go.Figure()
+        add_ensemble_band(fig_cc, hourly_df["time"], cc_mean, cc_p10, cc_p90, "Cloud Cover", "%", "#cbd5e1", fill_alpha=0.22)
+        apply_meteogram_layout(fig_cc, "Cloud Cover (%)", y_range=[0, 105], is_hourly=True)
+        st.plotly_chart(fig_cc, use_container_width=True)
+
+        # 7. Interactive Single-Day Drill-Down Inspector
+        st.markdown("---")
+        st.markdown("### 🔍 Single-Day Hourly Inspector")
+        available_dates = daily_df["time"].dt.date.tolist()
+        chosen_date = st.select_slider(
+            "Select a specific day to inspect its 24-hour ensemble breakdown:",
+            options=available_dates,
+            value=available_dates[0],
+            format_func=lambda d: d.strftime("%a, %d %b %Y"),
+        )
+
+        day_mask = hourly_df["time"].dt.date == chosen_date
+        day_hourly = hourly_df.loc[day_mask]
+
+        if not day_hourly.empty:
+            d_t_mean = t_mean.loc[day_mask]
+            d_t_p10 = t_p10.loc[day_mask]
+            d_t_p90 = t_p90.loc[day_mask]
+
+            d_pr_mean = pr_mean.loc[day_mask]
+            d_ws_mean = ws_mean.loc[day_mask]
+            d_ws_p10 = ws_p10.loc[day_mask]
+            d_ws_p90 = ws_p90.loc[day_mask]
+
+            d_cc_mean = cc_mean.loc[day_mask]
+            d_cc_p10 = cc_p10.loc[day_mask]
+            d_cc_p90 = cc_p90.loc[day_mask]
+
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Day Min / Max Temp", f"{d_t_mean.min():.1f}° / {d_t_mean.max():.1f}°C")
+            c2.metric("Day Total Rain (Mean)", f"{d_pr_mean.sum():.2f} mm")
+            c3.metric("Day Mean Wind", f"{d_ws_mean.mean():.2f} m/s", f"Max: {d_ws_mean.max():.2f} m/s")
+            c4.metric("Day Mean Cloud Cover", f"{d_cc_mean.mean():.0f} %")
+
+            col_left, col_right = st.columns(2)
+            with col_left:
+                fig_d1 = go.Figure()
+                add_ensemble_band(fig_d1, day_hourly["time"], d_t_mean, d_t_p10, d_t_p90, "Temp", "°C", "#f97316")
+                fig_d1.add_trace(
+                    go.Bar(
+                        x=day_hourly["time"],
+                        y=d_pr_mean,
+                        name="Rain Mean (mm)",
+                        marker_color="#2563eb",
+                        opacity=0.75,
+                        yaxis="y2",
+                        hovertemplate="Rain: %{y:.2f} mm<extra></extra>",
+                    )
+                )
+                apply_meteogram_layout(fig_d1, "Temp (°C)", show_rangeslider=False, is_hourly=True)
+                fig_d1.update_layout(
+                    title=dict(text="Hourly Temperature & Rain", font=dict(color="white", size=14)),
+                    xaxis=dict(rangeselector=None, tickformat="%H:%M"),
+                    yaxis2=dict(
+                        title=dict(text="Rain (mm)", font=dict(color="#60a5fa", size=12)),
+                        tickfont=dict(color="#60a5fa"),
+                        overlaying="y",
+                        side="right",
+                        showgrid=False,
+                        rangemode="tozero",
+                    ),
+                )
+                st.plotly_chart(fig_d1, use_container_width=True)
+
+            with col_right:
+                fig_d2 = go.Figure()
+                add_ensemble_band(fig_d2, day_hourly["time"], d_ws_mean, d_ws_p10, d_ws_p90, "Wind", "m/s", "#eab308")
+                add_ensemble_band(fig_d2, day_hourly["time"], d_cc_mean, d_cc_p10, d_cc_p90, "Cloud", "%", "#cbd5e1")
+                apply_meteogram_layout(fig_d2, "Wind (m/s) & Cloud (%)", show_rangeslider=False, is_hourly=True)
+                fig_d2.update_layout(
+                    title=dict(text="Hourly Wind Speed & Cloud Cover", font=dict(color="white", size=14)),
+                    xaxis=dict(rangeselector=None, tickformat="%H:%M"),
+                )
+                st.plotly_chart(fig_d2, use_container_width=True)
 
     except Exception as plot_err:
         st.error(f"Failed to assemble seasonal meteogram charts: {plot_err}")
