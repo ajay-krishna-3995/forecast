@@ -103,7 +103,7 @@ def fetch_ecmwf_seasonal(lat: float, lon: float, forecast_days: int = 92):
         params = {
             "latitude": lat,
             "longitude": lon,
-            "daily": ["temperature_2m_max", "temperature_2m_min", "precipitation"],
+            "daily": ["temperature_2m_max", "temperature_2m_min"],
             "hourly": ["temperature_2m", "precipitation", "wind_speed_10m", "cloud_cover"],
             "models": "ecmwf_seasonal_seamless",
             "forecast_days": forecast_days,
