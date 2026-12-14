@@ -26,7 +26,7 @@ st.set_page_config(
 # 1. REPO-RELATIVE MODEL PATH & CONSTANTS
 # ==============================================================================
 REPO_ROOT = Path(__file__).resolve().parent
-MODEL_JSON_PATH = REPO_ROOT / "amritsar_fog_forecast_results.json"
+MODEL_JSON_PATH = "amritsar_fog_forecast_results.json"
 
 DEFAULT_STATION = "42071"
 LAT = 31.6340
