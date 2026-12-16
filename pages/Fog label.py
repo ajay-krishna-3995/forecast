@@ -587,9 +587,9 @@ def build_hybrid_member_features(obs_df: pd.DataFrame, member_fcst_df: pd.DataFr
     g["Fog_roll_6h"] = g["Fog_Label"].rolling(2, min_periods=1).mean()
     g["P_lag_24h"] = g["P"].shift(8).bfill()
 
-    g["Near_Saturation"] = (g["T-Td"] <= 1.5).astype(int)
+    g["Near_Saturation"] = (g["T-Td"] <= 2).astype(int)
     g["Calm_Wind"] = (g["ff"] <= 2.0).astype(int)
-    g["High_Rh"] = (g["Hr"] >= 92.0).astype(int)
+    g["High_Rh"] = (g["Hr"] >= 90.0).astype(int)
     g["Fog_Regime_Interaction"] = g["Near_Saturation"] * g["Calm_Wind"]
     g["Wind_Spread_Interaction"] = g["ff"] * g["T-Td"]
           # 1. Thermodynamic & saturation features
