@@ -592,6 +592,41 @@ def build_hybrid_member_features(obs_df: pd.DataFrame, member_fcst_df: pd.DataFr
     g["High_Rh"] = (g["Hr"] >= 92.0).astype(int)
     g["Fog_Regime_Interaction"] = g["Near_Saturation"] * g["Calm_Wind"]
     g["Wind_Spread_Interaction"] = g["ff"] * g["T-Td"]
+          # 1. Thermodynamic & saturation features
+    e_s = 6.112 * np.exp((17.67 * g['T']) / (g['T'] + 243.5))
+    e_a = 6.112 * np.exp((17.67 * g['Td']) / (g['Td'] + 243.5))
+    g['VPD_hPa'] = (e_s - e_a).clip(lower=0.0)
+    g['Specific_Humidity_gkg'] = 1000.0 * (0.622 * e_a) / (g['P'] - 0.378 * e_a)
+    g['LCL_Height_m'] = 125.0 * g['T-Td']
+
+    # 2. Cooling & moisture tendencies + estimated hours to saturation
+    g['T_trend_3h'] = g['T'].diff(1).fillna(0.0)
+    g['Td_trend_3h'] = g['Td'].diff(1).fillna(0.0)
+    g['Td_trend_6h'] = g['Td'].diff(2).fillna(0.0)
+
+    cooling_rate_c_per_hr = (-g['T_trend_3h'] / 3.0).clip(lower=0.05)
+    g['Hours_To_Saturation'] = (g['T-Td'] / cooling_rate_c_per_hr).clip(
+        lower=0.0, upper=24.0)
+
+    # 3. Speed-weighted wind components & boundary-layer decoupling
+    rad = np.deg2rad(g['Wind_Deg'])
+    g['Wind_U'] = -g['ff'] * np.sin(rad)
+    g['Wind_V'] = -g['ff'] * np.cos(rad)
+    g['Wind_trend_3h'] = g['ff'].diff(1).fillna(0.0)
+
+    # 4. Log visibility & consecutive fog persistence duration
+    g['Log_Vis'] = np.log(g['Vis'].clip(lower=50.0))
+    fog_group = (g['Fog_Label'] != g['Fog_Label'].shift()).cumsum()
+    g['Consecutive_Fog_Slots'] = g.groupby(fog_group)['Fog_Label'].cumsum()
+
+    # 5. Higher-order regime interactions
+    g['No_Rain'] = (g['Prec_mm'] == 0.0).astype(int)
+    g['Rad_Fog_Triad'] = g['Near_Saturation'] * g['Calm_Wind'] * g['No_Rain']
+    prior_rain_12h = (
+        g['Prec_mm'].shift(1).rolling(4, min_periods=1).sum().fillna(0.0))
+    g['Post_Rain_Clear_6h'] = (
+        (prior_rain_12h > 0.5) & (g['Prec_mm'] == 0.0) & (g['ff'] <= 2.0)
+    ).astype(int)
 
     return g, n_vis_substituted
 
