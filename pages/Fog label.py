@@ -19,7 +19,7 @@ from lxml import etree, html
 # 0. PAGE CONFIG (MUST BE FIRST STREAMLIT COMMAND)
 # ==============================================================================
 st.set_page_config(
-    page_title="Amritsar (42071) Fog Forecast",
+    page_title="Amritsar (42071) Hybrid LWC-Gultepe & ML Fog Forecast",
     page_icon="🌫️",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -37,7 +37,7 @@ DEFAULT_STATION = "42071"
 LAT = 31.6340
 LON = 74.8723
 SYNOPTIC_HOURS_UTC = {0, 3, 6, 9, 12, 15, 18, 21}
-LOG_CYCLE_HOURS_UTC = {0, 6, 12, 18}  # Fixed cycles to prevent duplicate intra-day spam
+CLIMATOLOGICAL_FOG_RATE = 0.4651
 
 OGIMET_URL = "https://www.ogimet.com/cgi-bin/gsynres"
 OGIMET_HEADERS = {
@@ -76,19 +76,21 @@ TIER_SEVERITY = {
     "HIGH FOG RISK": 3,
 }
 
-# Fallback Month x UTC-Hour wet-fog climatology (Vis <= 1000 m & T-Td <= 2.0 C)
-# Reflects sharp seasonal ramp from Nov (11) -> peak Dec/Jan (12, 1) -> Feb (2)
+VIS_SEVERITY_RANK = {
+    "No Fog (≥1000 m)": 0,
+    "Shallow Fog (500–1000 m)": 1,
+    "Moderate Fog (200–500 m)": 2,
+    "Dense Fog (50–200 m)": 3,
+    "Very Dense Fog (<50 m)": 4,
+}
+
 DEFAULT_MONTH_HOUR_CLIM = {
-    # Month 11 (Nov 15-30: early radiation fog onset)
     (11, 0): 0.24, (11, 3): 0.26, (11, 6): 0.08, (11, 9): 0.02,
     (11, 12): 0.02, (11, 15): 0.06, (11, 18): 0.12, (11, 21): 0.18,
-    # Month 12 (Dec: steep ramp-up to peak winter fog)
     (12, 0): 0.54, (12, 3): 0.56, (12, 6): 0.26, (12, 9): 0.08,
     (12, 12): 0.07, (12, 15): 0.18, (12, 18): 0.34, (12, 21): 0.46,
-    # Month 1 (Jan: peak Indo-Gangetic fog persistence)
     (1, 0): 0.62, (1, 3): 0.64, (1, 6): 0.34, (1, 9): 0.12,
     (1, 12): 0.10, (1, 15): 0.22, (1, 18): 0.40, (1, 21): 0.52,
-    # Month 2 (Feb 1-29: rapid late-winter dissipation)
     (2, 0): 0.28, (2, 3): 0.30, (2, 6): 0.10, (2, 9): 0.02,
     (2, 12): 0.02, (2, 15): 0.05, (2, 18): 0.12, (2, 21): 0.20,
 }
@@ -96,7 +98,6 @@ DEFAULT_MONTH_HOUR_CLIM = {
 
 @st.cache_resource
 def load_month_hour_climatology() -> dict:
-    """Loads empirical (Month, Hour_UTC) wet-fog rates from CSV if committed to repo."""
     if CLIM_CSV_PATH.exists():
         df_c = pd.read_csv(CLIM_CSV_PATH)
         if {"Month", "Hour_UTC", "Clim_Fog_Rate"}.issubset(df_c.columns):
@@ -111,7 +112,99 @@ MONTH_HOUR_CLIM = load_month_hour_climatology()
 
 
 # ==============================================================================
-# 2. IN-MEMORY OGIMET SYNOP FETCHER
+# 2. HYBRID THERMODYNAMIC LWC + GULTEPE & MILBRANDT (2009) RH VISIBILITY ENGINE
+# ==============================================================================
+def compute_gultepe_hybrid_visibility(
+    T: np.ndarray,
+    Td: np.ndarray,
+    RH: np.ndarray,
+    P_hpa: np.ndarray,
+    ws_ms: np.ndarray,
+    nd_cm3: float = 350.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Calculates horizontal visibility (meters) and diagnosed LWC (g m^-3):
+    1. Diagnoses near-surface condensed LWC from T, Td, P, and wind mixing when
+       T - Td <= 0.5 C and RH >= 96%, then applies Gultepe et al. (2006) Eq. 27:
+           VIS_km = 1.002 / (LWC * Nd)^0.6473  (with polluted continental Nd = 350 cm^-3)
+    2. Falls back to Gultepe & Milbrandt (2009) 5th-percentile low-visibility RH curve:
+           VIS_km = -0.000114 * RH^2.7 + 27.45
+       whenever LWC < 0.005 g m^-3.
+    """
+    T_arr = np.asarray(T, dtype=float)
+    Td_arr = np.asarray(Td, dtype=float)
+    rh_arr = np.clip(np.asarray(RH, dtype=float), 1.0, 100.0)
+    p_arr = np.asarray(P_hpa, dtype=float)
+    ws_arr = np.asarray(ws_ms, dtype=float)
+
+    spread = np.maximum(T_arr - Td_arr, 0.0)
+    T_k = T_arr + 273.15
+
+    # Moist air density (kg/m^3) and Clausius-Clapeyron saturation slope (dq_s / dT)
+    rho_air = (p_arr * 100.0) / (287.05 * T_k)
+    e_s = 6.112 * np.exp((17.67 * T_arr) / (T_arr + 243.5))  # hPa
+    q_s = 0.622 * e_s / np.maximum(p_arr - e_s, 1.0)
+    dq_dT = q_s * (4302.645 / ((T_arr + 243.5) ** 2))  # kg/kg per K
+
+    # Condensed LWC (g/m^3) when T - Td <= 0.5 C and RH >= 96%, damped by turbulent wind > 2.5 m/s
+    cond_excess_K = np.maximum(0.5 - spread, 0.0)
+    wind_damping = np.where(ws_arr > 2.5, np.exp(-0.5 * (ws_arr - 2.5)), 1.0)
+    lwc_gm3 = np.where(
+        (rh_arr >= 96.0) & (spread <= 0.5),
+        rho_air * dq_dT * cond_excess_K * 1000.0 * wind_damping,
+        0.0,
+    )
+    lwc_gm3 = np.clip(lwc_gm3, 0.0, 0.5)
+
+    # 1. Gultepe et al. (2006) Eq. 27 (valid for 0.005 < LWC < 0.5 g m^-3)
+    lwc_safe = np.maximum(lwc_gm3, 1e-4)
+    vis_eq27_m = 1000.0 * (1.002 / np.power(lwc_safe * nd_cm3, 0.6473))
+
+    # 2. Gultepe & Milbrandt (2009) 5% low-visibility percentile RH fallback
+    vis_rh5_km = np.maximum(-0.000114 * np.power(rh_arr, 2.7) + 27.45, 0.05)
+    vis_rh5_m = vis_rh5_km * 1000.0
+
+    vis_m = np.where(lwc_gm3 >= 0.005, np.minimum(vis_eq27_m, vis_rh5_m), vis_rh5_m)
+    return np.clip(vis_m, 50.0, 10000.0), lwc_gm3
+
+
+def classify_visibility_fog_condition(
+    vis_m: float,
+    t_c: float,
+    td_c: float,
+    rh_pct: float,
+    ws_ms: float,
+    prec_mmh: float = 0.0,
+) -> tuple[int, str]:
+    """
+    Evaluates physical radiation-fog conditions alongside calculated hybrid visibility:
+      - Calculated Visibility <= 1000 m
+      - Near-saturation dew-point spread (T - Td <= 2.0 C)
+      - High relative humidity (RH >= 90%)
+      - Light boundary-layer wind (ff <= 2.5 m/s)
+      - No active heavy rain scavenging (Prec < 0.1 mm/h)
+    """
+    spread = max(t_c - td_c, 0.0)
+    is_fog = (
+        (vis_m <= 1000.0)
+        and (spread <= 2.0)
+        and (rh_pct >= 90.0)
+        and (ws_ms <= 2.5)
+        and (prec_mmh < 0.1)
+    )
+    if not is_fog:
+        return 0, "No Fog (≥1000 m)"
+    if vis_m <= 50.0:
+        return 1, "Very Dense Fog (<50 m)"
+    if vis_m < 200.0:
+        return 1, "Dense Fog (50–200 m)"
+    if vis_m < 500.0:
+        return 1, "Moderate Fog (200–500 m)"
+    return 1, "Shallow Fog (500–1000 m)"
+
+
+# ==============================================================================
+# 3. IN-MEMORY OGIMET SYNOP FETCHER
 # ==============================================================================
 def canon(text: str) -> str:
     t = re.sub(r"\s+", "", text).split("(")[0]
@@ -191,11 +284,6 @@ def parse_ogimet_page(tree):
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_ogimet_in_memory(station: str, end_utc_iso: str, ndays: int = 11, attempts: int = 5) -> pd.DataFrame:
-    """
-    Fetches last `ndays` of Ogimet SYNOP reports into a DataFrame.
-    Catches HTTP and lxml parse errors cleanly and raises RuntimeError on failure
-    so empty tables are never cached.
-    """
     end_utc = datetime.fromisoformat(end_utc_iso)
     start_utc = end_utc - timedelta(days=ndays - 1)
 
@@ -257,10 +345,9 @@ def fetch_ogimet_in_memory(station: str, end_utc_iso: str, ndays: int = 11, atte
 
 
 # ==============================================================================
-# 3. IN-MEMORY DOMAIN CLEANING & QC PIPELINE
+# 4. IN-MEMORY DOMAIN CLEANING & QC PIPELINE
 # ==============================================================================
 def parse_precip_hourly_rate(prec_series: pd.Series) -> pd.Series:
-    """Converts Ogimet accumulated precipitation ('4.0/6h', 'Tr/6h') to hourly mm/h."""
     def _convert(val):
         if pd.isna(val):
             return np.nan
@@ -280,13 +367,6 @@ def parse_precip_hourly_rate(prec_series: pd.Series) -> pd.Series:
 
 
 def clean_ogimet_in_memory(ds_raw: pd.DataFrame, apply_winter_filter: bool = True) -> pd.DataFrame:
-    """
-    Cleans raw Ogimet SYNOP DataFrame in memory:
-    - Keeps exact 3-hourly synoptic reports (00, 03, 06, ..., 21 UTC)
-    - Keeps Fog_Label = (Vis <= 1000 m) to match the trained ML model's input distribution
-    - Computes Verified_Fog = (Vis <= 1000 m) & (T - Td <= 2.0 C) separately for scoring
-    - Normalizes rainfall /Xh to mm/h and sets missing rain to 0 without forward-filling
-    """
     if ds_raw is None or ds_raw.empty:
         return pd.DataFrame()
 
@@ -358,9 +438,7 @@ def clean_ogimet_in_memory(ds_raw: pd.DataFrame, apply_winter_filter: bool = Tru
     daily_ds["Vis"] = pd.to_numeric(daily_ds["Vis"], errors="coerce")
     daily_ds = daily_ds.dropna(subset=["Vis"]).copy()
 
-    # Keep Fog_Label identical to training definition (Vis <= 1000 m) for model inputs
     daily_ds["Fog_Label"] = (daily_ds["Vis"] <= 1000.0).astype(int)
-    # Separate wet-fog verification target excluding dry haze (Vis <= 1000 m & T - Td <= 2.0 C)
     daily_ds["Verified_Fog"] = ((daily_ds["Vis"] <= 1000.0) & (daily_ds["T-Td"] <= 2.0)).astype(int)
     daily_ds["Dry_Haze_Flag"] = ((daily_ds["Vis"] <= 1000.0) & (daily_ds["T-Td"] > 2.0)).astype(int)
 
@@ -373,7 +451,7 @@ def clean_ogimet_in_memory(ds_raw: pd.DataFrame, apply_winter_filter: bool = Tru
 
 
 # ==============================================================================
-# 4. REPO MODEL ARTIFACT & 51-MEMBER ECMWF ENSEMBLE FORECASTING
+# 5. REPO MODEL ARTIFACT & 51-MEMBER ECMWF ENSEMBLE FORECASTING
 # ==============================================================================
 @st.cache_resource
 def parse_ml_artifact(raw_bytes: bytes):
@@ -468,11 +546,6 @@ def fetch_ecmwf_ensemble_51(lat: float = LAT, lon: float = LON, forecast_days: i
 
 
 def prepare_3h_obs_grid(clean_obs_df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Reindexes exact 3-hourly synoptic reports onto a continuous 3h UTC grid,
-    sets missing Prec_mm to 0.0 without forward-filling, and preserves Fog_Label (model)
-    alongside Verified_Fog (scoring).
-    """
     obs = clean_obs_df.drop(columns=["Tmax", "Tmin"], errors="ignore").copy()
     obs["Datetime_UTC"] = pd.to_datetime(obs["Datetime_UTC"])
     obs = obs[
@@ -503,7 +576,6 @@ def prepare_3h_obs_grid(clean_obs_df: pd.DataFrame) -> pd.DataFrame:
         obs[col] = pd.to_numeric(obs[col], errors="coerce")
     obs[interp_cols] = obs[interp_cols].interpolate(method="linear", limit_direction="both")
 
-    # Do not forward-fill rainfall; missing slots default to 0.0
     obs["Prec_mm"] = pd.to_numeric(obs["Prec_mm"], errors="coerce").fillna(0.0)
     obs["T-Td"] = (obs["T"] - obs["Td"]).clip(lower=0.0)
     obs["Fog_Label"] = (obs["Vis"] <= 1000.0).astype(int)
@@ -512,7 +584,16 @@ def prepare_3h_obs_grid(clean_obs_df: pd.DataFrame) -> pd.DataFrame:
     return obs
 
 
-def build_hybrid_member_features(obs_df: pd.DataFrame, member_fcst_df: pd.DataFrame):
+def build_hybrid_member_features(
+    obs_df: pd.DataFrame,
+    member_fcst_df: pd.DataFrame,
+    nd_cm3: float = 350.0,
+):
+    """
+    Merges anchored live observations with one ensemble member's forecast,
+    calculates visibility using the Hybrid Thermodynamic LWC (Gultepe Eq. 27)
+    + Gultepe & Milbrandt (2009) 5% percentile RH fallback, and builds all 30 features.
+    """
     if obs_df is not None and not obs_df.empty:
         t_obs_max = obs_df["Datetime_UTC"].max()
         future_fcst = member_fcst_df[member_fcst_df["Datetime_UTC"] > t_obs_max].copy()
@@ -547,23 +628,25 @@ def build_hybrid_member_features(obs_df: pd.DataFrame, member_fcst_df: pd.DataFr
         est_ta = g["T"] + 0.33 * e_hpa - 0.70 * g["ff"] - 4.00
         g["Ta"] = g["Ta"].fillna(pd.Series(est_ta, index=g.index))
 
+    # Compute Hybrid Gultepe Eq. 27 LWC + 5% RH visibility across all rows for diagnostics/alerts
+    hybrid_vis_m, diagnosed_lwc = compute_gultepe_hybrid_visibility(
+        T=g["T"].to_numpy(),
+        Td=g["Td"].to_numpy(),
+        RH=g["Hr"].to_numpy(),
+        P_hpa=g["P"].to_numpy(),
+        ws_ms=g["ff"].to_numpy(),
+        nd_cm3=nd_cm3,
+    )
+    g["LWC_gm3"] = diagnosed_lwc
+
+    # Substitute missing NWP visibility with Hybrid Gultepe visibility while preserving real station Vis
     vis_missing_mask = g["Vis"].isna()
     n_vis_substituted = int(vis_missing_mask.sum())
     if n_vis_substituted > 0:
-        spread = (g["T"] - g["Td"]).clip(lower=0.0)
-        rh = g["Hr"].clip(1.0, 100.0)
-        est_vis = (
-            6000.0
-            * np.exp(-0.085 * np.maximum(rh - 70.0, 0.0))
-            * (1.0 + 1.4 * spread)
-        )
-        est_vis = np.where(g["ff"] > 2.5, est_vis * (1.0 + 0.45 * (g["ff"] - 2.5)), est_vis)
-        est_vis = np.clip(est_vis, 50.0, 10000.0)
-        g["Vis"] = g["Vis"].fillna(pd.Series(est_vis, index=g.index))
+        g["Vis"] = g["Vis"].fillna(pd.Series(hybrid_vis_m, index=g.index))
 
     g["Prec_mm"] = pd.to_numeric(g["Prec_mm"], errors="coerce").fillna(0.0)
     g["T-Td"] = (g["T"] - g["Td"]).clip(lower=0.0)
-    # Match training input definition (Vis <= 1000 m)
     g["Fog_Label"] = (g["Vis"] <= 1000.0).astype(int)
 
     g["Wind_sin"] = np.sin(np.deg2rad(g["Wind_Deg"]))
@@ -624,6 +707,7 @@ def run_forecast_pipeline(
     lon: float,
     forecast_days: int,
     run_utc: datetime,
+    nd_cm3: float = 350.0,
 ):
     obs_3h = (
         prepare_3h_obs_grid(clean_obs_df)
@@ -658,6 +742,8 @@ def run_forecast_pipeline(
             )
 
     member_probs = {}
+    member_vis_dict = {}
+    member_lwc_dict = {}
     hybrid_timeline = None
     total_vis_substituted = 0
 
@@ -675,20 +761,25 @@ def run_forecast_pipeline(
             "Vis": raw_ens[vis_map[m_key]] if m_key in vis_map else np.nan,
         })
 
-        feat_m, n_sub = build_hybrid_member_features(obs_3h, m_raw_df)
+        feat_m, n_sub = build_hybrid_member_features(obs_3h, m_raw_df, nd_cm3=nd_cm3)
         total_vis_substituted += n_sub
         if hybrid_timeline is None:
             hybrid_timeline = feat_m[["Datetime_UTC", "Is_Observed", "Is_Interpolated"]].copy()
 
         col_label = "Fog_Prob_control" if m_key == "control" else f"Fog_Prob{m_key}"
         member_probs[col_label] = predict_from_artifact(feat_m, artifact)
+        member_vis_dict[m_key] = feat_m["Vis"].to_numpy()
+        member_lwc_dict[m_key] = feat_m["LWC_gm3"].to_numpy()
 
     probs_df = pd.DataFrame(member_probs)
+    vis_members_df = pd.DataFrame(member_vis_dict)
+    lwc_members_df = pd.DataFrame(member_lwc_dict)
 
     t_cols = [t_map[k] for k in member_keys]
     td_cols = [td_map[k] for k in member_keys]
     rh_cols = [rh_map[k] for k in member_keys]
     ff_cols = [ff_map[k] for k in member_keys]
+    pr_cols = [pr_map[k] for k in member_keys]
     p_cols = [p_map[k] for k in member_keys if k in p_map]
 
     if has_obs:
@@ -700,8 +791,9 @@ def run_forecast_pipeline(
             "Hr": future_ens[rh_cols].mean(axis=1),
             "ff": future_ens[ff_cols].mean(axis=1),
             "P": future_ens[p_cols].mean(axis=1) if p_cols else 1017.0,
+            "Prec_mm": future_ens[pr_cols].mean(axis=1),
         })
-        obs_weather = obs_3h[["Datetime_UTC", "T", "Td", "Hr", "ff", "P"]].copy()
+        obs_weather = obs_3h[["Datetime_UTC", "T", "Td", "Hr", "ff", "P", "Prec_mm"]].copy()
         weather_merged = (
             pd.concat([obs_weather, ens_weather_future], ignore_index=True)
             .sort_values("Datetime_UTC")
@@ -715,6 +807,7 @@ def run_forecast_pipeline(
             "Hr": raw_ens[rh_cols].mean(axis=1),
             "ff": raw_ens[ff_cols].mean(axis=1),
             "P": raw_ens[p_cols].mean(axis=1) if p_cols else 1017.0,
+            "Prec_mm": raw_ens[pr_cols].mean(axis=1),
         })
 
     source_labels = np.where(
@@ -726,6 +819,26 @@ def run_forecast_pipeline(
     valid_utc = hybrid_timeline["Datetime_UTC"] + pd.Timedelta(hours=6)
     run_ts_naive = pd.Timestamp(run_utc).tz_localize(None)
     lead_hours = (valid_utc - run_ts_naive).dt.total_seconds().div(3600.0).round(1)
+
+    vis_mean_arr = vis_members_df.mean(axis=1).to_numpy()
+    vis_p10_arr = vis_members_df.quantile(0.10, axis=1).to_numpy()
+    vis_p90_arr = vis_members_df.quantile(0.90, axis=1).to_numpy()
+    lwc_mean_arr = lwc_members_df.mean(axis=1).to_numpy()
+
+    # Evaluate physical visibility + meteorological fog conditions at each input timestamp
+    vis_alerts = []
+    vis_regimes = []
+    for v_m, t_c, td_c, rh_p, w_s, pr_m in zip(
+        vis_mean_arr,
+        weather_merged["T"].to_numpy(),
+        weather_merged["Td"].to_numpy(),
+        weather_merged["Hr"].to_numpy(),
+        weather_merged["ff"].to_numpy(),
+        weather_merged["Prec_mm"].to_numpy(),
+    ):
+        v_flag, v_label = classify_visibility_fog_condition(v_m, t_c, td_c, rh_p, w_s, pr_m)
+        vis_alerts.append(v_flag)
+        vis_regimes.append(v_label)
 
     forecast_df = pd.DataFrame({
         "Input_UTC": hybrid_timeline["Datetime_UTC"],
@@ -741,6 +854,13 @@ def run_forecast_pipeline(
         "Hr": weather_merged["Hr"].round(1),
         "ff": weather_merged["ff"].round(2),
         "P": weather_merged["P"].round(1),
+        "Prec_mmh": weather_merged["Prec_mm"].round(2),
+        "LWC_Mean_gm3": np.round(lwc_mean_arr, 4),
+        "Vis_P10_m": np.round(vis_p10_arr, 0),
+        "Vis_Mean_m": np.round(vis_mean_arr, 0),
+        "Vis_P90_m": np.round(vis_p90_arr, 0),
+        "Vis_Fog_Alert": vis_alerts,
+        "Vis_Fog_Category": vis_regimes,
         "Fog_Prob_P10": probs_df.quantile(0.10, axis=1).round(4),
         "Fog_Prob_Mean": probs_df.mean(axis=1).round(4),
         "Fog_Prob_Median": probs_df.quantile(0.50, axis=1).round(4),
@@ -767,6 +887,7 @@ def run_forecast_pipeline(
 
     diagnostics = {
         "n_members": len(member_keys),
+        "nd_cm3": nd_cm3,
         "avg_vis_substituted_per_member": round(total_vis_substituted / max(len(member_keys), 1), 1),
         **api_schema_info,
     }
@@ -774,10 +895,9 @@ def run_forecast_pipeline(
 
 
 # ==============================================================================
-# 5. CRASH-PROOF, READ-THEN-MERGE GITHUB LOGGING & STRATIFIED VERIFICATION
+# 6. CRASH-PROOF, READ-THEN-MERGE GITHUB LOGGING & STRATIFIED VERIFICATION
 # ==============================================================================
 def get_github_log_config() -> tuple[str, str, str]:
-    """Safely reads GitHub persistence credentials from st.secrets or env vars."""
     gh_token = os.environ.get("GITHUB_TOKEN", "")
     gh_repo = os.environ.get("GITHUB_REPO", "")
     gh_path = os.environ.get("GITHUB_LOG_PATH", "forecast_verification_log.csv")
@@ -794,7 +914,6 @@ def get_github_log_config() -> tuple[str, str, str]:
 
 
 def fetch_github_log_and_sha(gh_token: str, gh_repo: str, gh_path: str) -> tuple[pd.DataFrame, str | None]:
-    """Fetches existing remote CSV log content + file SHA from GitHub before writing."""
     if not gh_token or not gh_repo:
         return pd.DataFrame(), None
 
@@ -820,13 +939,6 @@ def fetch_github_log_and_sha(gh_token: str, gh_repo: str, gh_path: str) -> tuple
 
 
 def sync_forecast_log(forecast_df: pd.DataFrame, obs_df: pd.DataFrame, run_utc: datetime) -> str:
-    """
-    Crash-safe logging:
-    1. Quantizes run timestamp to fixed 6-hourly cycle (00, 06, 12, 18 UTC) so intra-day
-       reloads never duplicate the same cycle.
-    2. Reads existing GitHub log FIRST, merges with local/session rows, deduplicates on
-       (Run_Cycle_UTC, Valid_UTC), and commits back to GitHub.
-    """
     cycle_ts = pd.Timestamp(run_utc).tz_localize(None).floor("6h")
     cycle_key = cycle_ts.strftime("%Y-%m-%d %H:%M")
 
@@ -840,7 +952,11 @@ def sync_forecast_log(forecast_df: pd.DataFrame, obs_df: pd.DataFrame, run_utc: 
     )
 
     new_rows = forecast_df[
-        ["Valid_UTC", "Valid_IST", "Lead_Hours", "Source", "Fog_Prob_Mean", "Members_Alert_Pct", "Fog_Alert"]
+        [
+            "Valid_UTC", "Valid_IST", "Lead_Hours", "Source",
+            "Vis_Mean_m", "LWC_Mean_gm3", "Vis_Fog_Alert",
+            "Fog_Prob_Mean", "Members_Alert_Pct", "Fog_Alert",
+        ]
     ].copy()
     new_rows.insert(0, "Run_Cycle_UTC", cycle_key)
     new_rows["Persistence_Fog_Prob"] = last_obs_fog
@@ -857,7 +973,6 @@ def sync_forecast_log(forecast_df: pd.DataFrame, obs_df: pd.DataFrame, run_utc: 
     frames.append(new_rows)
 
     combined = pd.concat(frames, ignore_index=True)
-    # Backwards compatibility if older logs used 'Run_UTC'
     if "Run_UTC" in combined.columns and "Run_Cycle_UTC" in combined.columns:
         combined["Run_Cycle_UTC"] = combined["Run_Cycle_UTC"].fillna(combined["Run_UTC"])
         combined = combined.drop(columns=["Run_UTC"])
@@ -907,11 +1022,6 @@ def assign_lead_bucket(lead_h: float) -> str:
 
 
 def compute_stratified_brier_verification(obs_df: pd.DataFrame) -> dict:
-    """
-    Computes Brier Score and Brier Skill Score by lead-time bucket against:
-    (1) Month x UTC-Hour climatology, and
-    (2) Same-pair latest-observation persistence.
-    """
     log_df = st.session_state.get("verif_log_df")
     if log_df is None and FORECAST_LOG_PATH.exists():
         log_df = pd.read_csv(FORECAST_LOG_PATH)
@@ -943,7 +1053,6 @@ def compute_stratified_brier_verification(obs_df: pd.DataFrame) -> dict:
         bs_clim = float(np.mean((sub["Clim_Prob"] - sub["Observed_Fog"]) ** 2))
         bss_clim = 1.0 - (bs_model / bs_clim) if bs_clim > 0 else np.nan
 
-        # Evaluate model and persistence on the EXACT SAME valid pairs
         same_pers = sub.dropna(subset=["Persistence_Fog_Prob"])
         if not same_pers.empty:
             bs_model_pers = float(np.mean((same_pers["Fog_Prob_Mean"] - same_pers["Observed_Fog"]) ** 2))
@@ -970,7 +1079,7 @@ def compute_stratified_brier_verification(obs_df: pd.DataFrame) -> dict:
 
 
 # ==============================================================================
-# 6. CHART STYLING
+# 7. CHART STYLING
 # ==============================================================================
 def style_ax(ax):
     ax.patch.set_alpha(0)
@@ -987,7 +1096,7 @@ def style_ax(ax):
 
 
 # ==============================================================================
-# 7. SIDEBAR CONTROLS & IN-MEMORY EXECUTION
+# 8. SIDEBAR CONTROLS & IN-MEMORY EXECUTION
 # ==============================================================================
 with st.sidebar:
     st.header("🛰️ Live Station & Ensemble Settings")
@@ -997,20 +1106,31 @@ with st.sidebar:
     winter_only = st.checkbox("Enforce Nov 15 – Feb 29 Winter Filter", value=True)
 
     st.markdown("---")
+    st.header("🔬 Gultepe Eq. 27 Microphysics")
+    nd_cm3 = st.slider(
+        "Fog Droplet Number Conc. Nd (cm⁻³)",
+        min_value=100,
+        max_value=400,
+        value=350,
+        step=25,
+        help="Polluted Indo-Gangetic continental fog regime: 300–400 cm⁻³; clean rural: 100–200 cm⁻³.",
+    )
+
+    st.markdown("---")
     uploaded_json = st.file_uploader("Override Model JSON (optional)", type=["json"])
     (ML_ARTIFACT, THRESHOLD), json_name = load_repo_ml_artifact(uploaded_json)
 
     if ML_ARTIFACT is not None:
-        st.success(f"✅ Model Loaded: `{json_name}` (Single-model cutoff ≥ {THRESHOLD:.2f})")
+        st.success(f"✅ Model Loaded: `{json_name}` (Cutoff ≥ {THRESHOLD:.2f})")
     else:
         st.error("❌ `amritsar_fog_forecast_results.json` not found in GitHub repo root.")
 
     refresh_btn = st.button("🔄 Refresh Live Forecast", type="primary", use_container_width=True)
 
-st.title("🌫️ Amritsar (WMO 42071) Live Fog Forecast")
+st.title("🌫️ Amritsar (WMO 42071) Hybrid LWC–Gultepe & ML Fog Forecast")
 st.caption(
-    "In-Memory Pipeline: **Ogimet Live SYNOP** + **51-Member ECMWF IFS Ensemble (`ecmwf_ifs025`)** "
-    "→ **30-Feature Logistic Regression** (`+6h` observation-anchored nowcast; >72h extended NWP guidance)"
+    "Visibility Physics: **Gultepe et al. (2006) Eq. 27** (`VIS = 1.002 / (LWC·Nd)^0.6473` when `T−Td ≤ 0.5°C, RH ≥ 96%`) "
+    "+ **Gultepe & Milbrandt (2009) 5% Percentile RH Fallback** (`VIS = −0.000114·RH^2.7 + 27.45`)"
 )
 
 if ML_ARTIFACT is None:
@@ -1021,7 +1141,7 @@ if refresh_btn:
 
 now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
 
-with st.spinner("Fetching live Ogimet observations & running 51-member ECMWF ensemble forecast..."):
+with st.spinner("Fetching live Ogimet observations & computing Hybrid LWC–Gultepe visibility + 51-member ML probabilities..."):
     try:
         raw_ogimet = fetch_ogimet_in_memory(
             station=station_id,
@@ -1043,19 +1163,19 @@ with st.spinner("Fetching live Ogimet observations & running 51-member ECMWF ens
             lon=LON,
             forecast_days=forecast_days,
             run_utc=now_utc,
+            nd_cm3=float(nd_cm3),
         )
     except Exception as err:
         st.error(f"Forecast pipeline error: {err}")
         st.stop()
 
-# Isolated logging try/except so a GitHub or secrets issue NEVER takes down the forecast
 try:
     log_status = sync_forecast_log(forecast_out, obs_grid, now_utc)
 except Exception as log_err:
     log_status = f"Logging skipped ({type(log_err).__name__}: {log_err})"
 
 # ==============================================================================
-# 8. FORECAST OUTPUTS (HIGHEST-SLOT ALERT BANNER, DIAGNOSTICS, CHARTS & TABLES)
+# 9. FORECAST OUTPUTS (VISIBILITY + ML ALERTS, CHARTS & TABLES)
 # ==============================================================================
 if not obs_grid.empty:
     real_obs_only = obs_grid[obs_grid["Is_Interpolated"] == 0]
@@ -1065,13 +1185,12 @@ if not obs_grid.empty:
         f"📡 **Latest Real Ogimet Obs ({latest_obs['Datetime_UTC']:%Y-%m-%d %H:%M UTC}):** "
         f"`T={latest_obs['T']:.1f}°C` | `Td={latest_obs['Td']:.1f}°C` | `RH={latest_obs['Hr']:.0f}%` | "
         f"`Wind={latest_obs['ff']:.2f} m/s` | `Vis={latest_obs['Vis']:.0f} m`  |  "
-        f"**Ensemble:** `{diag['n_members']}` members | Native Vis: `{diag['has_native_vis']}` | "
-        f"Substituted Vis steps/member: `{diag['avg_vis_substituted_per_member']}` | Dry-haze excluded from scoring: `{dry_haze_count}`"
+        f"**Gultepe Eq. 27 `Nd`:** `{nd_cm3} cm⁻³` | Substituted Vis steps/member: `{diag['avg_vis_substituted_per_member']}` | Dry-haze excluded: `{dry_haze_count}`"
     )
 else:
     st.warning("⚠️ No active winter-window Ogimet rows found for this date; running pure 51-member ECMWF ensemble.")
 
-# Select the highest severity tier across all slots, then pick peak probability within that tier
+# 1. Highest-severity ML probability slot
 forecast_out["_tier_rank"] = forecast_out["Risk_Tier"].map(TIER_SEVERITY).fillna(0)
 max_tier_rank = int(forecast_out["_tier_rank"].max())
 top_tier_slots = forecast_out[forecast_out["_tier_rank"] == max_tier_rank]
@@ -1082,52 +1201,115 @@ alert_tier = str(alert_row["Risk_Tier"])
 alert_prob = float(alert_row["Fog_Prob_Mean"])
 alert_agree = float(alert_row["Members_Alert_Pct"])
 alert_time_ist = alert_row["Valid_IST"].strftime("%b %d %H:%M IST")
-total_fog_hrs = int(forecast_out["Fog_Alert"].sum() * 3)
+total_ml_fog_hrs = int(forecast_out["Fog_Alert"].sum() * 3)
 
-nowcast_row = forecast_out.iloc[0]
-nowcast_prob = float(nowcast_row["Fog_Prob_Mean"])
-nowcast_valid_ist = nowcast_row["Valid_IST"].strftime("%b %d %H:%M IST")
+# 2. Minimum Hybrid Gultepe Visibility slot + Physical Fog Conditions Alert
+min_vis_idx = int(forecast_out["Vis_Mean_m"].idxmin())
+min_vis_row = forecast_out.loc[min_vis_idx]
+min_vis_m = float(min_vis_row["Vis_Mean_m"])
+min_vis_lwc = float(min_vis_row["LWC_Mean_gm3"])
+min_vis_time_ist = min_vis_row["Weather_IST"].strftime("%b %d %H:%M IST")
+min_vis_cat = str(min_vis_row["Vis_Fog_Category"])
+total_vis_fog_hrs = int(forecast_out["Vis_Fog_Alert"].sum() * 3)
 
-if alert_tier == "HIGH FOG RISK":
+# Combined Alert Banner driven by both Hybrid Visibility Physics and ML Probability
+if min_vis_m < 200.0 and int(min_vis_row["Vis_Fog_Alert"]) == 1:
     st.error(
-        f"🔴 **HIGH FOG RISK ALERT:** Highest-risk slot reaches **{alert_prob*100:.1f}%** "
-        f"with **{alert_agree:.0f}%** member consensus at **{alert_time_ist}** (**{total_fog_hrs} fog alert hours**)."
+        f"🔴 **DENSE FOG VISIBILITY & ML ALERT:** Calculated Hybrid Gultepe visibility drops to **{min_vis_m:.0f} m** "
+        f"(`{min_vis_cat}`, diagnosed `LWC = {min_vis_lwc:.3f} g/m³`) at **{min_vis_time_ist}** "
+        f"({total_vis_fog_hrs} hrs with `Vis ≤ 1000 m` & physical fog conditions). "
+        f"ML 51-member peak: **{alert_prob*100:.1f}%** (**{alert_agree:.0f}%** agreement) at **{alert_time_ist}**."
     )
-elif alert_tier == "MODERATE FOG (ALERT)":
+elif int(min_vis_row["Vis_Fog_Alert"]) == 1 or alert_tier in ("HIGH FOG RISK", "MODERATE FOG (ALERT)"):
     st.warning(
-        f"🟡 **MODERATE FOG ADVISORY:** Highest-risk slot reaches **{alert_prob*100:.1f}%** "
-        f"(**{alert_agree:.0f}%** member consensus) at **{alert_time_ist}** (**{total_fog_hrs} fog alert hours**)."
+        f"🟡 **FOG ADVISORY (VISIBILITY + ML):** Minimum calculated visibility **{min_vis_m:.0f} m** "
+        f"(`{min_vis_cat}`) at **{min_vis_time_ist}** ({total_vis_fog_hrs} physical fog hrs). "
+        f"ML 51-member peak: **{alert_prob*100:.1f}%** (**{alert_agree:.0f}%** agreement) at **{alert_time_ist}**."
     )
 elif alert_tier == "FOG WATCH":
     st.info(
-        f"🔵 **FOG WATCH:** Highest-risk slot reaches **{alert_prob*100:.1f}%** "
-        f"(**{alert_agree:.0f}%** member consensus) at **{alert_time_ist}**."
+        f"🔵 **FOG WATCH:** Minimum calculated visibility **{min_vis_m:.0f} m** at **{min_vis_time_ist}**; "
+        f"ML 51-member probability reaches **{alert_prob*100:.1f}%** at **{alert_time_ist}**."
     )
 else:
     st.success(
-        f"🟢 **CLEAR / LOW FOG RISK:** Peak 51-member probability is **{alert_prob*100:.1f}%** "
-        f"(**{alert_agree:.0f}%** member consensus at **{alert_time_ist}**)."
+        f"🟢 **CLEAR / LOW FOG RISK:** Minimum calculated visibility stays at **{min_vis_m:.0f} m** "
+        f"and ML probability peaks at **{alert_prob*100:.1f}%**."
     )
 
 k1, k2, k3, k4 = st.columns(4)
 k1.metric(
-    f"Next +6h Nowcast ({nowcast_valid_ist})",
-    f"{nowcast_prob*100:.1f}%",
-    f"Alert = {int(nowcast_row['Fog_Alert'])} ({nowcast_row['Risk_Tier']})",
+    "Min Hybrid Gultepe Visibility",
+    f"{min_vis_m:.0f} m",
+    f"{min_vis_cat} at {min_vis_time_ist}",
 )
-k2.metric("Highest-Risk Slot Prob", f"{alert_prob*100:.1f}%", f"At {alert_time_ist}")
-k3.metric("Same-Slot Member Agreement", f"{alert_agree:.0f}%", f"Members ≥ {THRESHOLD:.2f}")
-k4.metric(f"Forecast Fog Hours ({forecast_days}d)", f"{total_fog_hrs} hrs", f"Slots ≥ {THRESHOLD:.2f}")
+k2.metric(
+    "Vis + Physical Fog Alert Hours",
+    f"{total_vis_fog_hrs} hrs",
+    f"Vis ≤ 1000m, T−Td ≤ 2°C, RH ≥ 90%, ff ≤ 2.5 m/s",
+)
+k3.metric(
+    "Highest-Risk ML Slot Prob",
+    f"{alert_prob*100:.1f}%",
+    f"{alert_agree:.0f}% members at {alert_time_ist}",
+)
+k4.metric(
+    f"ML Fog Alert Hours ({forecast_days}d)",
+    f"{total_ml_fog_hrs} hrs",
+    f"Slots ≥ {THRESHOLD:.2f}",
+)
 
 tab_charts, tab_tables, tab_verif = st.tabs([
-    "📈 Ensemble Probability & Weather Charts",
+    "📈 Hybrid Visibility & ML Ensemble Charts",
     "📋 Daily & 3-Hourly Forecast Tables",
     "🎯 Auto-Log & Stratified Brier Skill Score",
 ])
 
 with tab_charts:
+    st.markdown("#### Calculated Hybrid Gultepe Visibility (`Vis_Mean_m` & `P10–P90`) + Physical Fog Alerts (`Weather_IST`)")
+    fig_v, ax_v = plt.subplots(figsize=(12, 4.0))
+    fig_v.patch.set_alpha(0)
+    style_ax(ax_v)
+
+    ax_v.fill_between(
+        forecast_out["Weather_IST"],
+        forecast_out["Vis_P10_m"],
+        forecast_out["Vis_P90_m"],
+        color="#38bdf8",
+        alpha=0.20,
+        label="51-Member Visibility P10–P90 (m)",
+    )
+    ax_v.plot(
+        forecast_out["Weather_IST"],
+        forecast_out["Vis_Mean_m"],
+        color="#38bdf8",
+        linewidth=2.3,
+        label="Ensemble Mean Hybrid Visibility (m)",
+    )
+
+    vis_alert_pts = forecast_out[forecast_out["Vis_Fog_Alert"] == 1]
+    if not vis_alert_pts.empty:
+        ax_v.scatter(
+            vis_alert_pts["Weather_IST"],
+            vis_alert_pts["Vis_Mean_m"],
+            color="#ef4444",
+            s=42,
+            zorder=5,
+            label="Vis + Physical Fog Alert = 1",
+        )
+
+    ax_v.axhspan(0, 200, color="#991b1b", alpha=0.16, label="Dense Fog (<200 m)")
+    ax_v.axhspan(200, 1000, color="#ef4444", alpha=0.08, label="Moderate/Shallow Fog (200–1000 m)")
+    ax_v.axhline(1000, color="#ef4444", linestyle="--", linewidth=1.2)
+    ax_v.axhline(200, color="#f97316", linestyle=":", linewidth=1.2)
+    ax_v.set_ylabel("Visibility (m)", weight="bold")
+    ax_v.set_ylim(0, 10500)
+    ax_v.legend(loc="upper right", framealpha=0.15, labelcolor="white")
+    plt.tight_layout()
+    st.pyplot(fig_v, clear_figure=True)
+
     st.markdown("#### 51-Member ECMWF Ensemble ML Fog Probability & Consensus (`Valid_IST`)")
-    fig, ax = plt.subplots(figsize=(12, 4.2))
+    fig, ax = plt.subplots(figsize=(12, 4.0))
     fig.patch.set_alpha(0)
     style_ax(ax)
 
@@ -1187,7 +1369,7 @@ with tab_charts:
     c1, c2 = st.columns(2)
     with c1:
         st.markdown("#### 🌡️ Input Temperature & Dew Point (`Weather_IST`)")
-        fig_t, ax_t = plt.subplots(figsize=(6.5, 3.5))
+        fig_t, ax_t = plt.subplots(figsize=(6.5, 3.4))
         fig_t.patch.set_alpha(0)
         style_ax(ax_t)
         ax_t.plot(forecast_out["Weather_IST"], forecast_out["T"], color="#f97316", linewidth=2, label="Temp (°C)")
@@ -1199,11 +1381,11 @@ with tab_charts:
 
     with c2:
         st.markdown("#### 💨 Input Relative Humidity & Wind Speed (`Weather_IST`)")
-        fig_w, ax_w = plt.subplots(figsize=(6.5, 3.5))
+        fig_w, ax_w = plt.subplots(figsize=(6.5, 3.4))
         fig_w.patch.set_alpha(0)
         style_ax(ax_w)
         ax_w.plot(forecast_out["Weather_IST"], forecast_out["Hr"], color="#10b981", linewidth=2, label="RH (%)")
-        ax_w.axhline(92, color="#10b981", linestyle=":", alpha=0.7, label="High RH (92%)")
+        ax_w.axhline(96, color="#10b981", linestyle=":", alpha=0.8, label="LWC Condensation RH (96%)")
         ax_w2 = ax_w.twinx()
         ax_w2.plot(forecast_out["Weather_IST"], forecast_out["ff"], color="#eab308", linewidth=1.8, linestyle="--", label="Wind (m/s)")
         ax_w2.tick_params(colors="#eab308", labelsize=9)
@@ -1214,13 +1396,12 @@ with tab_charts:
         st.pyplot(fig_w, clear_figure=True)
 
 with tab_tables:
-    st.markdown("#### 📅 Daily Fog Forecast Summary (IST — Morning Member Agreement & Highest-Risk Slot)")
+    st.markdown("#### 📅 Daily Fog Forecast Summary (IST — Hybrid Visibility & ML Ensemble)")
     forecast_out["Date_IST"] = forecast_out["Valid_IST"].dt.date
     forecast_out["Hour_IST"] = forecast_out["Valid_IST"].dt.hour
 
     daily_rows = []
     for date_val, grp in forecast_out.groupby("Date_IST", sort=True):
-        # Morning window: 04:00–10:00 IST (05:30 & 08:30 IST slots) — % of members triggering fog in any morning slot
         morn_mask = grp["Hour_IST"].between(4, 10)
         morn_members = members_out.loc[grp.index[morn_mask]]
         if not morn_members.empty:
@@ -1236,26 +1417,30 @@ with tab_tables:
         p_max = float(day_peak_row["Fog_Prob_Mean"])
         a_max = float(day_peak_row["Members_Alert_Pct"])
 
+        worst_vis_cat = max(grp["Vis_Fog_Category"], key=lambda x: VIS_SEVERITY_RANK.get(x, 0))
+
         daily_rows.append({
             "Date_IST": date_val,
-            "Morning_Member_Agree_Pct (04–10 IST)": round(morning_agree_pct, 1) if not np.isnan(morning_agree_pct) else None,
-            "Peak_Slot_Mean_Prob": round(p_max, 4),
-            "Peak_Slot_Agree_Pct": round(a_max, 1),
-            "Peak_Slot_Time_IST": day_peak_row["Valid_IST"].strftime("%H:%M"),
-            "Fog_Alert_Hours": int(grp["Fog_Alert"].sum() * 3),
-            "Min_Input_Temp_C": round(float(grp["T"].min()), 2),
-            "Min_Input_Spread_C": round(float(grp["T-Td"].min()), 2),
-            "Mean_Input_Wind_ms": round(float(grp["ff"].mean()), 2),
-            "Daily_Outlook": str(day_peak_row["Risk_Tier"]),
+            "Min_Hybrid_Vis_m": int(grp["Vis_Mean_m"].min()),
+            "Worst_Vis_Category": worst_vis_cat,
+            "Vis_Fog_Alert_Hours": int(grp["Vis_Fog_Alert"].sum() * 3),
+            "Morning_ML_Agree_Pct (04–10 IST)": round(morning_agree_pct, 1) if not np.isnan(morning_agree_pct) else None,
+            "Peak_ML_Slot_Prob": round(p_max, 4),
+            "Peak_ML_Agree_Pct": round(a_max, 1),
+            "ML_Fog_Alert_Hours": int(grp["Fog_Alert"].sum() * 3),
+            "Min_Temp_C": round(float(grp["T"].min()), 2),
+            "Min_Spread_C": round(float(grp["T-Td"].min()), 2),
+            "Daily_ML_Outlook": str(day_peak_row["Risk_Tier"]),
         })
     daily_summary = pd.DataFrame(daily_rows)
     st.dataframe(daily_summary, use_container_width=True, hide_index=True)
 
-    st.markdown("#### 🕒 3-Hourly Synoptic Forecast Output (`Valid_IST` = Target, `Weather_IST` = Input)")
+    st.markdown("#### 🕒 3-Hourly Synoptic Forecast Output (Calculated Visibility, Physical Alerts & ML Probabilities)")
     display_cols = [
-        "Valid_IST", "Weather_IST", "Lead_Hours", "Horizon_Window", "Source",
-        "Fog_Prob_P10", "Fog_Prob_Mean", "Fog_Prob_Median", "Fog_Prob_P90",
-        "Members_Alert_Pct", "Fog_Alert", "Risk_Tier",
+        "Weather_IST", "Valid_IST", "Lead_Hours", "Source",
+        "Vis_P10_m", "Vis_Mean_m", "Vis_P90_m", "LWC_Mean_gm3",
+        "Vis_Fog_Alert", "Vis_Fog_Category",
+        "Fog_Prob_Mean", "Members_Alert_Pct", "Fog_Alert", "Risk_Tier",
         "T", "Td", "T-Td", "Hr", "ff", "P",
     ]
     st.dataframe(forecast_out[display_cols], use_container_width=True, hide_index=True)
