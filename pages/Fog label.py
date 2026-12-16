@@ -1,3 +1,4 @@
+import base64
 import json
 import re
 import time
@@ -10,7 +11,7 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
-from lxml import html
+from lxml import etree, html
 
 # ==============================================================================
 # 0. PAGE CONFIG (MUST BE FIRST STREAMLIT COMMAND)
@@ -32,7 +33,8 @@ FORECAST_LOG_PATH = REPO_ROOT / "forecast_verification_log.csv"
 DEFAULT_STATION = "42071"
 LAT = 31.6340
 LON = 74.8723
-CLIMATOLOGICAL_FOG_RATE = 0.4651  # Winter base rate from 2013-2026 training set
+SYNOPTIC_HOURS_UTC = {0, 3, 6, 9, 12, 15, 18, 21}
+CLIMATOLOGICAL_FOG_RATE = 0.4651  # Overall winter base rate (Nov 15 - Feb 29)
 
 OGIMET_URL = "https://www.ogimet.com/cgi-bin/gsynres"
 OGIMET_HEADERS = {
@@ -64,9 +66,22 @@ WIND_DIR_MAP = {
     "W": 270.0, "WNW": 292.5, "NW": 315.0, "NNW": 337.5,
 }
 
+# Diurnal-seasonal climatological fog rates by UTC synoptic hour for Amritsar winter
+# (derived from 13-winter training climatology; peak radiation fog at 00-03 UTC / 05:30-08:30 IST)
+HOURLY_CLIM_RATES_UTC = {
+    0: 0.72,
+    3: 0.74,
+    6: 0.42,
+    9: 0.18,
+    12: 0.16,
+    15: 0.34,
+    18: 0.52,
+    21: 0.64,
+}
+
 
 # ==============================================================================
-# 2. IN-MEMORY OGIMET SYNOP FETCHER (RAISES ON FAILURE — NEVER CACHES EMPTY)
+# 2. IN-MEMORY OGIMET SYNOP FETCHER (SAFE PARSING + RAISES ON FAILURE)
 # ==============================================================================
 def canon(text: str) -> str:
     t = re.sub(r"\s+", "", text).split("(")[0]
@@ -148,7 +163,8 @@ def parse_ogimet_page(tree):
 def fetch_ogimet_in_memory(station: str, end_utc_iso: str, ndays: int = 11, attempts: int = 5) -> pd.DataFrame:
     """
     Fetches last `ndays` of Ogimet SYNOP reports into a DataFrame.
-    Raises RuntimeError on network/parse failure so empty results are NEVER cached.
+    Catches HTTP and lxml HTML parse errors cleanly and raises RuntimeError on failure
+    so empty results are never cached.
     """
     end_utc = datetime.fromisoformat(end_utc_iso)
     start_utc = end_utc - timedelta(days=ndays - 1)
@@ -169,16 +185,16 @@ def fetch_ogimet_in_memory(station: str, end_utc_iso: str, ndays: int = 11, atte
     for i in range(attempts):
         try:
             r = requests.get(OGIMET_URL, params=params, headers=OGIMET_HEADERS, timeout=90)
-            if r.status_code == 200:
+            if r.status_code == 200 and r.content:
                 parsed = parse_ogimet_page(html.fromstring(r.content))
                 if parsed is not None:
                     records = parsed
                     break
-                last_err = "Ogimet HTML table structure not found"
+                last_err = "Ogimet SYNOP table not found in HTML response"
             else:
                 last_err = f"HTTP {r.status_code}"
-        except requests.RequestException as exc:
-            last_err = str(exc)
+        except (requests.RequestException, etree.ParserError, etree.XMLSyntaxError, ValueError) as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
         if i < attempts - 1:
             time.sleep(2 * (i + 1))
 
@@ -211,20 +227,24 @@ def fetch_ogimet_in_memory(station: str, end_utc_iso: str, ndays: int = 11, atte
 
 
 # ==============================================================================
-# 3. IN-MEMORY DOMAIN CLEANING & QC PIPELINE (ALL BUG FIXES APPLIED)
+# 3. IN-MEMORY DOMAIN CLEANING & QC PIPELINE
 # ==============================================================================
 def parse_precip_hourly_rate(prec_series: pd.Series) -> pd.Series:
     """
-    Converts Ogimet accumulated precipitation strings (e.g. '4.0/6h', '12.0/24h')
-    into an hourly mm/h equivalent so it matches Open-Meteo hourly precipitation.
+    Converts Ogimet accumulated precipitation strings ('4.0/6h', '12.0/24h', 'Tr/6h')
+    into hourly mm/h equivalent matching Open-Meteo hourly precipitation.
     """
     def _convert(val):
         if pd.isna(val):
-            return 0.0
+            return np.nan
         s = str(val).strip()
+        if not s:
+            return np.nan
+        if s.lower().startswith("tr"):
+            return 0.0
         m = PREC_WINDOW_RE.match(s)
         if not m:
-            return 0.0
+            return np.nan
         amount = float(m.group(1))
         hours = float(m.group(2)) if m.group(2) else 1.0
         return amount / max(hours, 1.0)
@@ -234,11 +254,11 @@ def parse_precip_hourly_rate(prec_series: pd.Series) -> pd.Series:
 
 def clean_ogimet_in_memory(ds_raw: pd.DataFrame, apply_winter_filter: bool = True) -> pd.DataFrame:
     """
-    Cleans raw Ogimet DataFrame in memory:
-    - Preserves cold nights down to -5 °C (Fix #2)
-    - Normalizes accumulated rainfall /Xh to hourly mm/h (Fix #5)
-    - Handles 'CAL' (calm) wind properly as 0 m/s without dropping >20 km/h gusts
-    - Includes Feb 29 in leap years
+    Cleans raw Ogimet SYNOP DataFrame in memory:
+    - Keeps exact 3-hourly synoptic reports (00, 03, 06, ..., 21 UTC) without off-hour overwriting
+    - Preserves cold nights (-5 °C to 40 °C) and Feb 29
+    - Excludes dry haze (Vis <= 1000 m with T - Td > 2.0 °C) from Fog_Label
+    - Normalizes accumulated rainfall /Xh to hourly mm/h
     """
     if ds_raw is None or ds_raw.empty:
         return pd.DataFrame()
@@ -251,6 +271,13 @@ def clean_ogimet_in_memory(ds_raw: pd.DataFrame, apply_winter_filter: bool = Tru
     )
     ds = ds.dropna(subset=["Datetime_UTC"]).copy()
 
+    # Keep ONLY exact 3-hourly synoptic timestamps (00, 03, ..., 21 UTC) so off-hour reports
+    # never overwrite true synoptic reports
+    exact_3h_mask = (ds["Datetime_UTC"].dt.minute == 0) & (
+        ds["Datetime_UTC"].dt.hour.isin(SYNOPTIC_HOURS_UTC)
+    )
+    ds = ds[exact_3h_mask].copy()
+
     if apply_winter_filter:
         m = ds["Datetime_UTC"].dt.month
         d = ds["Datetime_UTC"].dt.day
@@ -262,7 +289,6 @@ def clean_ogimet_in_memory(ds_raw: pd.DataFrame, apply_winter_filter: bool = Tru
     if daily_ds.empty:
         return pd.DataFrame()
 
-    # Normalize accumulated precipitation ('0.0/21h', '6.0/6h') to hourly mm/h
     daily_ds["Prec_mm"] = parse_precip_hourly_rate(daily_ds["Prec"])
 
     numeric_cols = ["T", "Td", "Hr", "Ta", "Tmax", "Tmin", "ff", "P", "Vis"]
@@ -272,7 +298,7 @@ def clean_ogimet_in_memory(ds_raw: pd.DataFrame, apply_winter_filter: bool = Tru
 
     daily_ds = daily_ds.sort_values("Datetime_UTC").reset_index(drop=True)
 
-    # Preserve calm ('CAL') as ff = 0.0 and handle direction cleanly
+    # Preserve calm ('CAL') as ff = 0.0
     ddd_upper = daily_ds["ddd"].astype(str).str.strip().str.upper()
     is_calm = ddd_upper == "CAL"
     daily_ds.loc[is_calm, "ff"] = daily_ds.loc[is_calm, "ff"].fillna(0.0)
@@ -281,7 +307,7 @@ def clean_ogimet_in_memory(ds_raw: pd.DataFrame, apply_winter_filter: bool = Tru
     daily_ds["ddd_clean"] = daily_ds["ddd_clean"].ffill().bfill()
     daily_ds["Wind_Deg"] = daily_ds["ddd_clean"].map(WIND_DIR_MAP).fillna(270.0)
 
-    # Physical outlier bounds (Fix #2: -5°C to 40°C preserves January cold nights; ff <= 90 km/h)
+    # Physical outlier bounds (-5°C to 40°C preserves cold January nights)
     daily_ds["T"] = daily_ds["T"].where((daily_ds["T"] >= -5.0) & (daily_ds["T"] <= 40.0), np.nan)
     daily_ds["Td"] = daily_ds["Td"].where((daily_ds["Td"] >= -10.0) & (daily_ds["Td"] <= 30.0), np.nan)
     daily_ds["Hr"] = daily_ds["Hr"].where((daily_ds["Hr"] >= 20.0) & (daily_ds["Hr"] <= 100.0), np.nan)
@@ -296,7 +322,6 @@ def clean_ogimet_in_memory(ds_raw: pd.DataFrame, apply_winter_filter: bool = Tru
     daily_ds["ff"] = daily_ds["ff"] / 3.6
     daily_ds["Prec_mm"] = daily_ds["Prec_mm"].fillna(0.0)
 
-    # Note: Verify Ogimet's 'Ta' definition matches training data; fallback to Steadman Ta if missing
     weather_cols = ["T", "ff", "Hr", "Td", "P", "Ta"]
     existing_cols = [col for col in weather_cols if col in daily_ds.columns]
     daily_ds[existing_cols] = daily_ds[existing_cols].interpolate(
@@ -309,18 +334,12 @@ def clean_ogimet_in_memory(ds_raw: pd.DataFrame, apply_winter_filter: bool = Tru
 
     daily_ds["T-Td"] = (daily_ds["T"] - daily_ds["Td"]).clip(lower=0.0)
 
-    # Fog label based on Vis <= 1000 m (also track dry-haze flag where T - Td > 2.0 °C)
+    # Fog requires Vis <= 1000 m AND near-saturation (T - Td <= 2.0 °C); dry haze is excluded
     daily_ds["Vis"] = pd.to_numeric(daily_ds["Vis"], errors="coerce")
-    daily_ds["Fog_Label"] = np.select(
-        [daily_ds["Vis"] <= 1000.0, daily_ds["Vis"] > 1000.0],
-        ["1", "0"],
-        default="Missing Vis",
-    )
-    daily_ds["Fog_Label"] = daily_ds["Fog_Label"].replace("Missing Vis", np.nan)
+    daily_ds = daily_ds.dropna(subset=["Vis"]).copy()
     daily_ds["Dry_Haze_Flag"] = ((daily_ds["Vis"] <= 1000.0) & (daily_ds["T-Td"] > 2.0)).astype(int)
+    daily_ds["Fog_Label"] = ((daily_ds["Vis"] <= 1000.0) & (daily_ds["T-Td"] <= 2.0)).astype(int)
 
-    daily_ds = daily_ds.dropna(subset=["Fog_Label"]).copy()
-    daily_ds["Fog_Label"] = daily_ds["Fog_Label"].astype(int)
     daily_ds = (
         daily_ds.sort_values("Datetime_UTC")
         .drop_duplicates(subset=["Datetime_UTC"], keep="last")
@@ -373,25 +392,19 @@ def predict_from_artifact(df_features: pd.DataFrame, model_artifact: dict) -> np
 
 
 def get_member_map(df: pd.DataFrame, variable: str) -> dict:
-    """
-    Maps member suffix ('' for control, '_member01'..'_member50') -> exact column name.
-    Prevents positional misalignment across variables (Fix #4).
-    """
+    """Maps exact member key ('control', '_member01'...'_member50') -> column name."""
     mapping = {}
     for col in df.columns:
         if col == variable:
             mapping["control"] = col
         elif col.startswith(f"{variable}_member"):
-            suffix = col[len(variable):]  # e.g. '_member01'
+            suffix = col[len(variable):]
             mapping[suffix] = col
     return mapping
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_ecmwf_ensemble_51(lat: float = LAT, lon: float = LON, forecast_days: int = 10):
-    """
-    Fetches 51-member ECMWF IFS Ensemble from Open-Meteo and inspects returned variables.
-    """
     url = "https://ensemble-api.open-meteo.com/v1/ensemble"
     params = {
         "latitude": lat,
@@ -420,9 +433,8 @@ def fetch_ecmwf_ensemble_51(lat: float = LAT, lon: float = LON, forecast_days: i
     hourly = pd.DataFrame(data["hourly"])
     hourly["Datetime_UTC"] = pd.to_datetime(hourly["time"])
     hourly = hourly.drop(columns=["time"]).sort_values("Datetime_UTC").reset_index(drop=True)
-    df_3h = hourly[hourly["Datetime_UTC"].dt.hour % 3 == 0].copy().reset_index(drop=True)
+    df_3h = hourly[hourly["Datetime_UTC"].dt.hour.isin(SYNOPTIC_HOURS_UTC)].copy().reset_index(drop=True)
 
-    # Check which optional variables Open-Meteo actually returned for ecmwf_ifs025
     api_schema_info = {
         "has_native_vis": bool(get_member_map(df_3h, "visibility")),
         "has_native_ta": bool(get_member_map(df_3h, "apparent_temperature")),
@@ -434,22 +446,27 @@ def fetch_ecmwf_ensemble_51(lat: float = LAT, lon: float = LON, forecast_days: i
 
 def prepare_3h_obs_grid(clean_obs_df: pd.DataFrame) -> pd.DataFrame:
     """
-    Anchors the 3-hourly observation grid with .floor('3h') so real synoptic reports
-    are never dropped due to off-minute timestamps (Fix #6), and flags interpolated rows.
+    Reindexes exact 3-hourly synoptic reports onto a continuous 3h UTC grid,
+    leaving Prec_mm as NaN at missing slots before forward-fill/interpolation,
+    and marking missing slots with Is_Interpolated = 1.
     """
     obs = clean_obs_df.drop(columns=["Tmax", "Tmin"], errors="ignore").copy()
-    obs["Datetime_UTC"] = pd.to_datetime(obs["Datetime_UTC"]).dt.round("3h")
+    obs["Datetime_UTC"] = pd.to_datetime(obs["Datetime_UTC"])
+    obs = obs[
+        (obs["Datetime_UTC"].dt.minute == 0)
+        & (obs["Datetime_UTC"].dt.hour.isin(SYNOPTIC_HOURS_UTC))
+    ].copy()
     obs = (
         obs.sort_values("Datetime_UTC")
         .drop_duplicates(subset=["Datetime_UTC"], keep="last")
         .reset_index(drop=True)
     )
+    if obs.empty:
+        return pd.DataFrame()
 
-    grid_start = obs["Datetime_UTC"].min().floor("3h")
-    grid_end = obs["Datetime_UTC"].max().floor("3h")
-    grid = pd.date_range(grid_start, grid_end, freq="3h")
-
+    grid = pd.date_range(obs["Datetime_UTC"].min(), obs["Datetime_UTC"].max(), freq="3h")
     real_timestamps = set(obs["Datetime_UTC"])
+
     obs = (
         obs.set_index("Datetime_UTC")
         .reindex(grid)
@@ -462,18 +479,16 @@ def prepare_3h_obs_grid(clean_obs_df: pd.DataFrame) -> pd.DataFrame:
     for col in interp_cols:
         obs[col] = pd.to_numeric(obs[col], errors="coerce")
     obs[interp_cols] = obs[interp_cols].interpolate(method="linear", limit_direction="both")
-    obs["Prec_mm"] = pd.to_numeric(obs["Prec_mm"], errors="coerce").fillna(0.0)
+
+    # Do not fabricate 0 rain for missing slots; carry nearest valid rate before filling remaining NaNs
+    obs["Prec_mm"] = pd.to_numeric(obs["Prec_mm"], errors="coerce").ffill().bfill().fillna(0.0)
     obs["T-Td"] = (obs["T"] - obs["Td"]).clip(lower=0.0)
-    obs["Fog_Label"] = (obs["Vis"] <= 1000.0).astype(int)
+    obs["Fog_Label"] = ((obs["Vis"] <= 1000.0) & (obs["T-Td"] <= 2.0)).astype(int)
     obs["Is_Observed"] = 1
     return obs
 
 
 def build_hybrid_member_features(obs_df: pd.DataFrame, member_fcst_df: pd.DataFrame):
-    """
-    Merges anchored live observations (t <= t_obs_max) with one ensemble member's forecast
-    (t > t_obs_max), tracks substituted visibility count, and builds all 30 features.
-    """
     if obs_df is not None and not obs_df.empty:
         t_obs_max = obs_df["Datetime_UTC"].max()
         future_fcst = member_fcst_df[member_fcst_df["Datetime_UTC"] > t_obs_max].copy()
@@ -522,9 +537,9 @@ def build_hybrid_member_features(obs_df: pd.DataFrame, member_fcst_df: pd.DataFr
         est_vis = np.clip(est_vis, 50.0, 10000.0)
         g["Vis"] = g["Vis"].fillna(pd.Series(est_vis, index=g.index))
 
-    g["Prec_mm"] = pd.to_numeric(g["Prec_mm"], errors="coerce").fillna(0.0)
+    g["Prec_mm"] = pd.to_numeric(g["Prec_mm"], errors="coerce").ffill().bfill().fillna(0.0)
     g["T-Td"] = (g["T"] - g["Td"]).clip(lower=0.0)
-    g["Fog_Label"] = (g["Vis"] <= 1000.0).astype(int)
+    g["Fog_Label"] = ((g["Vis"] <= 1000.0) & (g["T-Td"] <= 2.0)).astype(int)
 
     g["Wind_sin"] = np.sin(np.deg2rad(g["Wind_Deg"]))
     g["Wind_cos"] = np.cos(np.deg2rad(g["Wind_Deg"]))
@@ -536,6 +551,7 @@ def build_hybrid_member_features(obs_df: pd.DataFrame, member_fcst_df: pd.DataFr
     g["Season_sin"] = np.sin(2.0 * np.pi * doy / 365.25)
     g["Season_cos"] = np.cos(2.0 * np.pi * doy / 365.25)
 
+    # 8-slot daily grid (00..21 UTC): diff(2)=6h, shift(8)=24h
     g["Spread_trend_6h"] = g["T-Td"].diff(2).fillna(0.0)
     g["Vis_trend_6h"] = g["Vis"].diff(2).fillna(0.0)
     g["T_trend_6h"] = g["T"].diff(2).fillna(0.0)
@@ -556,7 +572,8 @@ def build_hybrid_member_features(obs_df: pd.DataFrame, member_fcst_df: pd.DataFr
     return g, n_vis_substituted
 
 
-def classify_fog_tier(prob: float, member_pct: float, threshold: float) -> str:
+def classify_fog_tier_same_slot(prob: float, member_pct: float, threshold: float) -> str:
+    """Evaluates alert tier from a single time slot's probability and member agreement."""
     if prob >= 0.70 and member_pct >= 65.0:
         return "HIGH FOG RISK"
     elif prob >= threshold or member_pct >= 50.0:
@@ -566,6 +583,16 @@ def classify_fog_tier(prob: float, member_pct: float, threshold: float) -> str:
     return "CLEAR / LOW RISK"
 
 
+def horizon_confidence_label(lead_hours: float) -> str:
+    if lead_hours <= 6.0:
+        return "High (Nowcast +6h)"
+    elif lead_hours <= 24.0:
+        return "Moderate (Day 1 NWP)"
+    elif lead_hours <= 72.0:
+        return "Fair (Days 2–3 NWP)"
+    return "Low (>72h Extended)"
+
+
 def run_forecast_pipeline(
     clean_obs_df: pd.DataFrame,
     artifact: dict,
@@ -573,6 +600,7 @@ def run_forecast_pipeline(
     lat: float,
     lon: float,
     forecast_days: int,
+    run_utc: datetime,
 ):
     obs_3h = (
         prepare_3h_obs_grid(clean_obs_df)
@@ -586,7 +614,6 @@ def run_forecast_pipeline(
         lat=lat, lon=lon, forecast_days=forecast_days
     )
 
-    # Fix #4: Pair columns strictly by member key ('control', '_member01'...'_member50')
     t_map = get_member_map(raw_ens, "temperature_2m")
     td_map = get_member_map(raw_ens, "dew_point_2m")
     rh_map = get_member_map(raw_ens, "relative_humidity_2m")
@@ -667,18 +694,23 @@ def run_forecast_pipeline(
             "P": raw_ens[p_cols].mean(axis=1) if p_cols else 1017.0,
         })
 
-    # Fix #1: Separate Input Weather Timestamp (Weather_IST) from +6h Forecast Target Timestamp (Valid_IST)
     source_labels = np.where(
         hybrid_timeline["Is_Observed"] == 1,
         np.where(hybrid_timeline["Is_Interpolated"] == 1, "OBS_INTERP", "LIVE_OBS (Ogimet)"),
         "ECMWF_51_ENS",
     )
 
+    valid_utc = hybrid_timeline["Datetime_UTC"] + pd.Timedelta(hours=6)
+    run_ts_naive = pd.Timestamp(run_utc).tz_localize(None)
+    lead_hours = (valid_utc - run_ts_naive).dt.total_seconds().div(3600.0).round(1)
+
     forecast_df = pd.DataFrame({
         "Input_UTC": hybrid_timeline["Datetime_UTC"],
         "Weather_IST": hybrid_timeline["Datetime_UTC"] + pd.Timedelta(hours=5, minutes=30),
-        "Valid_UTC": hybrid_timeline["Datetime_UTC"] + pd.Timedelta(hours=6),
-        "Valid_IST": hybrid_timeline["Datetime_UTC"] + pd.Timedelta(hours=11, minutes=30),
+        "Valid_UTC": valid_utc,
+        "Valid_IST": valid_utc + pd.Timedelta(hours=5, minutes=30),
+        "Lead_Hours": lead_hours,
+        "Horizon_Skill": [horizon_confidence_label(lh) for lh in lead_hours],
         "Source": source_labels,
         "T": weather_merged["T"].round(2),
         "Td": weather_merged["Td"].round(2),
@@ -696,7 +728,7 @@ def run_forecast_pipeline(
     if has_obs:
         start_utc = latest_obs_utc + pd.Timedelta(hours=6)
     else:
-        start_utc = pd.Timestamp.utcnow().tz_localize(None).floor("3h")
+        start_utc = run_ts_naive.floor("3h")
 
     end_utc = start_utc + pd.Timedelta(days=forecast_days)
     mask = (forecast_df["Valid_UTC"] >= start_utc) & (forecast_df["Valid_UTC"] <= end_utc)
@@ -706,7 +738,7 @@ def run_forecast_pipeline(
 
     forecast_out["Fog_Alert"] = (forecast_out["Fog_Prob_Mean"] >= threshold).astype(int)
     forecast_out["Risk_Tier"] = [
-        classify_fog_tier(p, pct, threshold)
+        classify_fog_tier_same_slot(p, pct, threshold)
         for p, pct in zip(forecast_out["Fog_Prob_Mean"], forecast_out["Members_Alert_Pct"])
     ]
 
@@ -719,49 +751,154 @@ def run_forecast_pipeline(
 
 
 # ==============================================================================
-# 5. FORECAST LOGGING & BRIER SKILL SCORE VERIFICATION HELPER
+# 5. AUTOMATIC PERSISTENT LOGGING & LEAD-TIME BRIER SKILL SCORE VERIFICATION
 # ==============================================================================
-def append_forecast_to_log(forecast_df: pd.DataFrame, run_utc: datetime):
-    """Appends current forecast run to local CSV log for post-event BSS verification."""
-    log_rows = forecast_df[
-        ["Valid_UTC", "Valid_IST", "Source", "Fog_Prob_Mean", "Members_Alert_Pct", "Fog_Alert"]
-    ].copy()
-    log_rows.insert(0, "Run_UTC", run_utc.strftime("%Y-%m-%d %H:%M"))
-    log_rows["Lead_Hours"] = (
-        (pd.to_datetime(log_rows["Valid_UTC"]) - pd.Timestamp(run_utc).tz_localize(None))
-        .dt.total_seconds()
-        .div(3600.0)
-        .round(1)
+def push_log_to_github_if_configured(csv_content: str, commit_msg: str) -> str:
+    """
+    If GITHUB_TOKEN and GITHUB_REPO are set in st.secrets, commits the verification log
+    to GitHub so it survives Streamlit Cloud container restarts.
+    """
+    gh_token = st.secrets.get("GITHUB_TOKEN", "")
+    gh_repo = st.secrets.get("GITHUB_REPO", "")  # e.g. "username/amritsar-fog"
+    gh_path = st.secrets.get("GITHUB_LOG_PATH", "forecast_verification_log.csv")
+    if not gh_token or not gh_repo:
+        return "Local/Session Log (set GITHUB_TOKEN & GITHUB_REPO in st.secrets for cloud persistence)"
+
+    api_url = f"https://api.github.com/repos/{gh_repo}/contents/{gh_path}"
+    headers = {
+        "Authorization": f"Bearer {gh_token}",
+        "Accept": "application/vnd.github+json",
+    }
+    sha = None
+    get_resp = requests.get(api_url, headers=headers, timeout=15)
+    if get_resp.status_code == 200:
+        sha = get_resp.json().get("sha")
+
+    payload = {
+        "message": commit_msg,
+        "content": base64.b64encode(csv_content.encode("utf-8")).decode("ascii"),
+    }
+    if sha:
+        payload["sha"] = sha
+
+    put_resp = requests.put(api_url, headers=headers, json=payload, timeout=20)
+    if put_resp.status_code in (200, 201):
+        return f"Synced to GitHub ({gh_repo}/{gh_path})"
+    return f"Local Log Saved (GitHub sync HTTP {put_resp.status_code})"
+
+
+def auto_log_forecast_run(
+    forecast_df: pd.DataFrame, obs_df: pd.DataFrame, run_utc: datetime
+) -> str:
+    """Automatically saves each run once per Run_UTC without requiring a button press."""
+    run_key = run_utc.strftime("%Y-%m-%d %H:%M")
+    if st.session_state.get("last_logged_run_utc") == run_key:
+        return st.session_state.get("last_log_status", "Already logged for this run.")
+
+    last_obs_fog = (
+        int(obs_df[obs_df["Is_Interpolated"] == 0].iloc[-1]["Fog_Label"])
+        if (not obs_df.empty and (obs_df["Is_Interpolated"] == 0).any())
+        else np.nan
     )
-    if FORECAST_LOG_PATH.exists():
+
+    log_rows = forecast_df[
+        ["Valid_UTC", "Valid_IST", "Lead_Hours", "Source", "Fog_Prob_Mean", "Members_Alert_Pct", "Fog_Alert"]
+    ].copy()
+    log_rows.insert(0, "Run_UTC", run_key)
+    log_rows["Persistence_Fog_Prob"] = last_obs_fog
+
+    if "verif_log_df" in st.session_state:
+        existing = st.session_state["verif_log_df"]
+    elif FORECAST_LOG_PATH.exists():
         existing = pd.read_csv(FORECAST_LOG_PATH)
-        combined = pd.concat([existing, log_rows], ignore_index=True)
-        combined = combined.drop_duplicates(subset=["Run_UTC", "Valid_UTC"], keep="last")
     else:
-        combined = log_rows
-    combined.to_csv(FORECAST_LOG_PATH, index=False)
+        existing = pd.DataFrame()
+
+    combined = (
+        pd.concat([existing, log_rows], ignore_index=True)
+        .drop_duplicates(subset=["Run_UTC", "Valid_UTC"], keep="last")
+        .reset_index(drop=True)
+    )
+    st.session_state["verif_log_df"] = combined
+
+    csv_str = combined.to_csv(index=False)
+    try:
+        FORECAST_LOG_PATH.write_text(csv_str, encoding="utf-8")
+    except OSError:
+        pass
+
+    status = push_log_to_github_if_configured(
+        csv_str, f"Auto-log fog forecast run {run_key} UTC"
+    )
+    st.session_state["last_logged_run_utc"] = run_key
+    st.session_state["last_log_status"] = status
+    return status
 
 
-def compute_brier_verification(obs_df: pd.DataFrame) -> dict:
-    """Scores archived forecast runs against arrived Ogimet Fog_Label observations."""
-    if not FORECAST_LOG_PATH.exists() or obs_df.empty:
+def assign_lead_bucket(lead_h: float) -> str:
+    if lead_h <= 6.0:
+        return "0–6 h"
+    elif lead_h <= 24.0:
+        return "6–24 h"
+    elif lead_h <= 72.0:
+        return "24–72 h"
+    return ">72 h"
+
+
+def compute_stratified_brier_verification(obs_df: pd.DataFrame) -> dict:
+    """
+    Computes Brier Score and Brier Skill Score separately for 0-6h, 6-24h, 24-72h, and >72h
+    against (1) diurnal UTC-hour climatology and (2) latest-observation persistence.
+    """
+    log_df = st.session_state.get("verif_log_df")
+    if log_df is None and FORECAST_LOG_PATH.exists():
+        log_df = pd.read_csv(FORECAST_LOG_PATH)
+    if log_df is None or log_df.empty or obs_df.empty:
         return {}
-    log_df = pd.read_csv(FORECAST_LOG_PATH)
-    log_df["Valid_UTC"] = pd.to_datetime(log_df["Valid_UTC"])
-    obs_verif = obs_df[obs_df["Is_Interpolated"] == 0][["Datetime_UTC", "Fog_Label"]].rename(
+
+    df_l = log_df.copy()
+    df_l["Valid_UTC"] = pd.to_datetime(df_l["Valid_UTC"])
+
+    real_obs = obs_df[obs_df["Is_Interpolated"] == 0][["Datetime_UTC", "Fog_Label"]].rename(
         columns={"Datetime_UTC": "Valid_UTC", "Fog_Label": "Observed_Fog"}
     )
-    merged = pd.merge(log_df, obs_verif, on="Valid_UTC", how="inner")
+    merged = pd.merge(df_l, real_obs, on="Valid_UTC", how="inner")
     if merged.empty:
         return {}
-    bs_model = float(np.mean((merged["Fog_Prob_Mean"] - merged["Observed_Fog"]) ** 2))
-    bs_clim = float(np.mean((CLIMATOLOGICAL_FOG_RATE - merged["Observed_Fog"]) ** 2))
-    bss = 1.0 - (bs_model / bs_clim) if bs_clim > 0 else np.nan
+
+    merged["Valid_Hour_UTC"] = merged["Valid_UTC"].dt.hour
+    merged["Clim_Prob"] = merged["Valid_Hour_UTC"].map(HOURLY_CLIM_RATES_UTC).fillna(CLIMATOLOGICAL_FOG_RATE)
+    merged["Lead_Bucket"] = merged["Lead_Hours"].apply(assign_lead_bucket)
+
+    bucket_order = ["0–6 h", "6–24 h", "24–72 h", ">72 h"]
+    summary_rows = []
+    for bucket in bucket_order:
+        sub = merged[merged["Lead_Bucket"] == bucket]
+        if sub.empty:
+            continue
+        bs_model = float(np.mean((sub["Fog_Prob_Mean"] - sub["Observed_Fog"]) ** 2))
+        bs_clim = float(np.mean((sub["Clim_Prob"] - sub["Observed_Fog"]) ** 2))
+        bss_clim = 1.0 - (bs_model / bs_clim) if bs_clim > 0 else np.nan
+
+        valid_pers = sub.dropna(subset=["Persistence_Fog_Prob"])
+        if not valid_pers.empty:
+            bs_pers = float(np.mean((valid_pers["Persistence_Fog_Prob"] - valid_pers["Observed_Fog"]) ** 2))
+            bss_pers = 1.0 - (bs_model / bs_pers) if bs_pers > 0 else np.nan
+        else:
+            bs_pers, bss_pers = np.nan, np.nan
+
+        summary_rows.append({
+            "Lead_Horizon": bucket,
+            "Verified_Pairs": len(sub),
+            "Model_BS": round(bs_model, 4),
+            "Diurnal_Clim_BS": round(bs_clim, 4),
+            "BSS_vs_Diurnal_Clim": round(bss_clim, 4),
+            "Persistence_BS": round(bs_pers, 4) if not np.isnan(bs_pers) else None,
+            "BSS_vs_Persistence": round(bss_pers, 4) if not np.isnan(bss_pers) else None,
+        })
+
     return {
-        "n_pairs": len(merged),
-        "brier_score": round(bs_model, 4),
-        "clim_brier_score": round(bs_clim, 4),
-        "brier_skill_score": round(bss, 4),
+        "lead_summary_df": pd.DataFrame(summary_rows),
         "paired_df": merged.sort_values(["Valid_UTC", "Run_UTC"], ascending=[False, False]),
     }
 
@@ -807,7 +944,7 @@ with st.sidebar:
 st.title("🌫️ Amritsar (WMO 42071) Live Fog Forecast")
 st.caption(
     "In-Memory Pipeline: **Ogimet Live SYNOP** + **51-Member ECMWF IFS Ensemble (`ecmwf_ifs025`)** "
-    "→ **30-Feature Logistic Regression** (`+6h` nowcast held-out ROC-AUC: `0.9186`; multi-day horizons use NWP ensemble trajectories)"
+    "→ **30-Feature Logistic Regression** (`+6h` nowcast held-out ROC-AUC: `0.9186`; skill degrades beyond `72h`)"
 )
 
 if ML_ARTIFACT is None:
@@ -839,13 +976,15 @@ with st.spinner("Fetching live Ogimet observations & running 51-member ECMWF ens
             lat=LAT,
             lon=LON,
             forecast_days=forecast_days,
+            run_utc=now_utc,
         )
+        log_status = auto_log_forecast_run(forecast_out, obs_grid, now_utc)
     except Exception as err:
         st.error(f"Forecast pipeline error: {err}")
         st.stop()
 
 # ==============================================================================
-# 8. FORECAST OUTPUTS (KPI CARDS, DIAGNOSTICS, CHARTS & TABLES)
+# 8. FORECAST OUTPUTS (SAME-SLOT ALERTS, DIAGNOSTICS, CHARTS & TABLES)
 # ==============================================================================
 if not obs_grid.empty:
     real_obs_only = obs_grid[obs_grid["Is_Interpolated"] == 0]
@@ -856,35 +995,38 @@ if not obs_grid.empty:
         f"`T={latest_obs['T']:.1f}°C` | `Td={latest_obs['Td']:.1f}°C` | `RH={latest_obs['Hr']:.0f}%` | "
         f"`Wind={latest_obs['ff']:.2f} m/s` | `Vis={latest_obs['Vis']:.0f} m`  |  "
         f"**Ensemble Schema:** `{diag['n_members']}` members | Native Vis: `{diag['has_native_vis']}` | "
-        f"Substituted Vis steps/member: `{diag['avg_vis_substituted_per_member']}` | Dry-haze obs (`Vis≤1km & T-Td>2°C`): `{dry_haze_count}`"
+        f"Substituted Vis steps/member: `{diag['avg_vis_substituted_per_member']}` | Dry-haze excluded: `{dry_haze_count}`"
     )
 else:
     st.warning("⚠️ No active winter-window Ogimet rows found for this date; running pure 51-member ECMWF ensemble.")
 
-peak_prob = float(forecast_out["Fog_Prob_Mean"].max())
+# Pull peak probability AND peak agreement from the EXACT SAME time slot row (Fix #1)
 peak_idx = int(forecast_out["Fog_Prob_Mean"].idxmax())
-peak_time_ist = forecast_out.loc[peak_idx, "Valid_IST"].strftime("%b %d %H:%M IST")
-peak_agree = float(forecast_out["Members_Alert_Pct"].max())
+peak_row = forecast_out.loc[peak_idx]
+peak_prob = float(peak_row["Fog_Prob_Mean"])
+peak_slot_agree = float(peak_row["Members_Alert_Pct"])
+peak_time_ist = peak_row["Valid_IST"].strftime("%b %d %H:%M IST")
+peak_tier = str(peak_row["Risk_Tier"])
 total_fog_hrs = int(forecast_out["Fog_Alert"].sum() * 3)
 
 nowcast_row = forecast_out.iloc[0]
 nowcast_prob = float(nowcast_row["Fog_Prob_Mean"])
 nowcast_valid_ist = nowcast_row["Valid_IST"].strftime("%b %d %H:%M IST")
 
-if peak_prob >= 0.70 and peak_agree >= 65.0:
+if peak_tier == "HIGH FOG RISK":
     st.error(
         f"🔴 **HIGH FOG RISK ALERT:** Peak 51-member probability reaches **{peak_prob*100:.1f}%** "
-        f"around **{peak_time_ist}** (**{peak_agree:.0f}%** member consensus, **{total_fog_hrs} fog alert hours**)."
+        f"with **{peak_slot_agree:.0f}%** member consensus at **{peak_time_ist}** (**{total_fog_hrs} fog alert hours**)."
     )
-elif peak_prob >= THRESHOLD or peak_agree >= 50.0:
+elif peak_tier == "MODERATE FOG (ALERT)":
     st.warning(
-        f"🟡 **MODERATE FOG ADVISORY:** Ensemble signal exceeds alert threshold, peaking at "
-        f"**{peak_prob*100:.1f}%** (**{peak_agree:.0f}%** member agreement) around **{peak_time_ist}**."
+        f"🟡 **MODERATE FOG ADVISORY:** Ensemble signal reaches **{peak_prob*100:.1f}%** "
+        f"(**{peak_slot_agree:.0f}%** member consensus) at **{peak_time_ist}** (**{total_fog_hrs} fog alert hours**)."
     )
 else:
     st.success(
-        f"🟢 **CLEAR / LOW FOG RISK:** Peak 51-member probability stays below cutoff at **{peak_prob*100:.1f}%** "
-        f"(max member agreement: **{peak_agree:.0f}%**)."
+        f"🟢 **CLEAR / LOW FOG RISK:** Peak 51-member probability is **{peak_prob*100:.1f}%** "
+        f"(**{peak_slot_agree:.0f}%** member consensus at **{peak_time_ist}**)."
     )
 
 k1, k2, k3, k4 = st.columns(4)
@@ -893,14 +1035,14 @@ k1.metric(
     f"{nowcast_prob*100:.1f}%",
     f"Alert = {int(nowcast_row['Fog_Alert'])} ({nowcast_row['Risk_Tier']})",
 )
-k2.metric("Peak Ensemble Fog Prob", f"{peak_prob*100:.1f}%", f"At {peak_time_ist}")
-k3.metric("Max 51-Member Agreement", f"{peak_agree:.0f}%", f"Members ≥ {THRESHOLD:.2f}")
+k2.metric("Peak Slot Ensemble Prob", f"{peak_prob*100:.1f}%", f"At {peak_time_ist}")
+k3.metric("Peak Slot Member Agreement", f"{peak_slot_agree:.0f}%", f"Same-slot consensus ≥ {THRESHOLD:.2f}")
 k4.metric(f"Forecast Fog Hours ({forecast_days}d)", f"{total_fog_hrs} hrs", f"Slots ≥ {THRESHOLD:.2f}")
 
 tab_charts, tab_tables, tab_verif = st.tabs([
     "📈 Ensemble Probability & Weather Charts",
     "📋 Daily & 3-Hourly Forecast Tables",
-    "🎯 Forecast Logging & Brier Skill Score",
+    "🎯 Auto-Log & Stratified Brier Skill Score",
 ])
 
 with tab_charts:
@@ -947,13 +1089,22 @@ with tab_charts:
         linestyle="--",
         label=f"Single-Model Cutoff ({THRESHOLD*100:.0f}%)",
     )
+    # Mark +72h extended horizon boundary
+    h72_rows = forecast_out[forecast_out["Lead_Hours"] >= 72.0]
+    if not h72_rows.empty:
+        ax.axvline(
+            h72_rows.iloc[0]["Valid_IST"],
+            color="#94a3b8",
+            linestyle="-.",
+            alpha=0.8,
+            label="+72h Extended Horizon (Lower Skill)",
+        )
     ax.set_ylabel("Probability / Agreement (%)", weight="bold")
     ax.set_ylim(0, 105)
     ax.legend(loc="upper right", framealpha=0.15, labelcolor="white")
     plt.tight_layout()
     st.pyplot(fig, clear_figure=True)
 
-    # Fix #1: Plot T, Td, RH, and Wind against Weather_IST (the actual timestamp of those fields!)
     c1, c2 = st.columns(2)
     with c1:
         st.markdown("#### 🌡️ Input Temperature & Dew Point (`Weather_IST`)")
@@ -984,35 +1135,45 @@ with tab_charts:
         st.pyplot(fig_w, clear_figure=True)
 
 with tab_tables:
-    st.markdown("#### 📅 Daily Fog Forecast Summary (IST — Separating Morning Window vs. 24h Peak)")
+    st.markdown("#### 📅 Daily Fog Forecast Summary (IST — Morning Fog Rule & Same-Slot Peak)")
     forecast_out["Date_IST"] = forecast_out["Valid_IST"].dt.date
     forecast_out["Hour_IST"] = forecast_out["Valid_IST"].dt.hour
 
     daily_rows = []
     for date_val, grp in forecast_out.groupby("Date_IST", sort=True):
-        morning_grp = grp[grp["Hour_IST"].between(2, 10)]  # 02:30, 05:30, 08:30 IST
-        morning_prob = float(morning_grp["Fog_Prob_Mean"].mean()) if not morning_grp.empty else np.nan
-        morning_agree = float(morning_grp["Members_Alert_Pct"].max()) if not morning_grp.empty else np.nan
-        peak_prob_day = float(grp["Fog_Prob_Mean"].max())
-        peak_agree_day = float(grp["Members_Alert_Pct"].max())
+        # Morning window: 04:00 to 10:00 IST (05:30 & 08:30 IST synoptic slots)
+        morn_mask = grp["Hour_IST"].between(4, 10)
+        morn_members = members_out.loc[grp.index[morn_mask]]
+        if not morn_members.empty:
+            # Probability that a member forecasts fog in >=2 slots (or >=1 if only 1 morning slot present)
+            req_slots = min(2, len(morn_members))
+            morning_fog_event_prob = float(((morn_members >= THRESHOLD).sum(axis=0) >= req_slots).mean())
+        else:
+            morning_fog_event_prob = np.nan
+
+        day_peak_idx = int(grp["Fog_Prob_Mean"].idxmax())
+        day_peak_row = grp.loc[day_peak_idx]
+        p_max = float(day_peak_row["Fog_Prob_Mean"])
+        a_max = float(day_peak_row["Members_Alert_Pct"])
+
         daily_rows.append({
             "Date_IST": date_val,
-            "Morning_Mean_Prob (02–09 IST)": round(morning_prob, 4) if not np.isnan(morning_prob) else None,
-            "Morning_Max_Agree_Pct": round(morning_agree, 1) if not np.isnan(morning_agree) else None,
-            "24h_Max_Slot_Prob": round(peak_prob_day, 4),
-            "24h_Max_Agree_Pct": round(peak_agree_day, 1),
+            "Morning_Fog_Event_Prob (04–10 IST)": round(morning_fog_event_prob, 4) if not np.isnan(morning_fog_event_prob) else None,
+            "Peak_Slot_Mean_Prob": round(p_max, 4),
+            "Peak_Slot_Agree_Pct": round(a_max, 1),
+            "Peak_Slot_Time_IST": day_peak_row["Valid_IST"].strftime("%H:%M"),
             "Fog_Alert_Hours": int(grp["Fog_Alert"].sum() * 3),
             "Min_Input_Temp_C": round(float(grp["T"].min()), 2),
             "Min_Input_Spread_C": round(float(grp["T-Td"].min()), 2),
             "Mean_Input_Wind_ms": round(float(grp["ff"].mean()), 2),
-            "Daily_Outlook": classify_fog_tier(peak_prob_day, peak_agree_day, THRESHOLD),
+            "Daily_Outlook": classify_fog_tier_same_slot(p_max, a_max, THRESHOLD),
         })
     daily_summary = pd.DataFrame(daily_rows)
     st.dataframe(daily_summary, use_container_width=True, hide_index=True)
 
-    st.markdown("#### 🕒 3-Hourly Synoptic Forecast Output (`Valid_IST` = Forecast Target, `Weather_IST` = Input Time)")
+    st.markdown("#### 🕒 3-Hourly Synoptic Forecast Output (`Valid_IST` = Target, `Weather_IST` = Input)")
     display_cols = [
-        "Valid_IST", "Weather_IST", "Source",
+        "Valid_IST", "Weather_IST", "Lead_Hours", "Horizon_Skill", "Source",
         "Fog_Prob_P10", "Fog_Prob_Mean", "Fog_Prob_Median", "Fog_Prob_P90",
         "Members_Alert_Pct", "Fog_Alert", "Risk_Tier",
         "T", "Td", "T-Td", "Hr", "ff", "P",
@@ -1020,22 +1181,20 @@ with tab_tables:
     st.dataframe(forecast_out[display_cols], use_container_width=True, hide_index=True)
 
 with tab_verif:
-    st.markdown("#### 🎯 Forecast Run Logging & Brier Skill Score (BSS) Verification")
+    st.markdown("#### 🎯 Automatic Forecast Logging & Lead-Time Stratified Brier Skill Score (BSS)")
     st.caption(
-        f"Logs each morning's forecast run (`forecast_verification_log.csv`) and scores verified pairs against "
-        f"arrived Ogimet observations (`Is_Interpolated == 0`) using winter base rate `p_clim = {CLIMATOLOGICAL_FOG_RATE:.4f}`."
+        f"Log Status: **{log_status}**  |  "
+        "Scores verified runs by lead horizon (`0–6 h`, `6–24 h`, `24–72 h`, `>72 h`) against "
+        "both **UTC-Hour Diurnal Climatology** and **Latest-Observation Persistence**."
     )
-    if st.button("💾 Save Current Forecast Run to Verification Log"):
-        append_forecast_to_log(forecast_out, now_utc)
-        st.success(f"Saved {len(forecast_out)} forecast steps for run `{now_utc:%Y-%m-%d %H:%M UTC}`.")
 
-    verif_stats = compute_brier_verification(obs_grid)
-    if verif_stats:
-        v1, v2, v3, v4 = st.columns(4)
-        v1.metric("Verified Forecast–Obs Pairs", verif_stats["n_pairs"])
-        v2.metric("Model Brier Score (BS)", f"{verif_stats['brier_score']:.4f}", "Lower is better (0 = perfect)")
-        v3.metric("Climatology BS", f"{verif_stats['clim_brier_score']:.4f}")
-        v4.metric("Brier Skill Score (BSS)", f"{verif_stats['brier_skill_score']:.4f}", "> 0 beats climatology")
-        st.dataframe(verif_stats["paired_df"], use_container_width=True, hide_index=True)
+    verif_stats = compute_stratified_brier_verification(obs_grid)
+    if verif_stats and not verif_stats["lead_summary_df"].empty:
+        st.dataframe(verif_stats["lead_summary_df"], use_container_width=True, hide_index=True)
+        with st.expander("View Paired Forecast vs. Observed Records"):
+            st.dataframe(verif_stats["paired_df"], use_container_width=True, hide_index=True)
     else:
-        st.info("No overlapping verified forecast–observation pairs yet. Save runs daily; once Ogimet reports arrive for those valid times, BSS will populate automatically.")
+        st.info(
+            "Current forecast run has been automatically logged. Once new Ogimet SYNOP reports arrive "
+            "for these valid times, lead-stratified Brier Skill Scores will populate automatically."
+        )
